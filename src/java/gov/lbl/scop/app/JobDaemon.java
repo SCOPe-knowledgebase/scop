@@ -68,6 +68,24 @@ public class JobDaemon {
     final public static int MAX_FAILURE_LENGTH = 200;
 
     /**
+     * How often to use the database connection while a job runs,
+     * so that the server does not drop it as idle
+     */
+    final public static int KEEPALIVE_SECONDS = 1800;
+
+    /**
+     * use the connection; a failure here is not the job's failure
+     */
+    final private static void keepAlive(Statement stmt) {
+        try {
+            ResultSet rs = stmt.executeQuery("select 1");
+            rs.close();
+        } catch (Exception e) {
+            System.out.println("keepalive failed: " + e.getMessage());
+        }
+    }
+
+    /**
      * max length of the status text kept for a job, over all its
      * failures (the most recent are kept)
      */
@@ -318,7 +336,20 @@ public class JobDaemon {
                     try {
                         Job j = new Job(jobTypeID, targetID, args, nFailures);
                         j.start();
-                        j.join(1000 * MAX_TIME_SECONDS);
+                        // Wait for the job, but keep the connection in
+                        // use meanwhile: the server drops a connection
+                        // that has been idle for wait_timeout (8 hours),
+                        // and the result of the job could then not be
+                        // recorded.
+                        long deadline = System.currentTimeMillis() + 1000L * MAX_TIME_SECONDS;
+                        while (j.isAlive()) {
+                            long left = deadline - System.currentTimeMillis();
+                            if (left <= 0)
+                                break;
+                            j.join(Math.min(left, 1000L * KEEPALIVE_SECONDS));
+                            if (j.isAlive())
+                                keepAlive(stmt);
+                        }
                         if (j.isAlive()) {
                             j.interrupt();
                             stmt.executeUpdate("insert into notify_message_queue (template_id, user_id) values (1,1)");
