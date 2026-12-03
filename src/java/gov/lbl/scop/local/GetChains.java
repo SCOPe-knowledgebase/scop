@@ -37,26 +37,42 @@ public class GetChains extends Program {
 
     /**
        Returns a HashMap with the keys being the chain ids
-       (Character) and the values being the chain types (String),
-       or null if failure
+       (Character) and the values being the chain types (String).
+       The map is empty when the script ran to its end and found no
+       chain with a one-letter id (an entry without polymer, or with
+       multi-letter chain ids only).  Throws an Exception when the
+       script did not run, did not exit with status 0, or left no
+       output file.
     */
-    final public static HashMap<Character,String> getChains(String fileName) {
+    final public static HashMap<Character,String> getChainsChecked(String fileName) throws Exception {
+        if (fileName == null)
+            throw new Exception("getChains: no file name");
         GetChains gc = new GetChains();
         HashMap<Character,String> rv = new HashMap<Character,String>();
-        BufferedReader infile;
-        String buffer;
+        File tmpFile = File.createTempFile("getch",null);
+        tmpFile.delete();
         try {
-            File tmpFile = File.createTempFile("getch",null);
-            tmpFile.delete();
-
             String[] input = new String[2];
             input[0] = fileName;
             input[1] = tmpFile.getPath();
 
-            gc.run(input);
+            Process p = gc.runBackground(input);
+            int status;
+            try {
+                status = p.waitFor();
+            }
+            catch (InterruptedException e) {
+                p.destroy();
+                Thread.currentThread().interrupt();
+                throw new Exception("getChains interrupted for "+fileName);
+            }
+            if (status != 0)
+                throw new Exception("getChains exited with status "+status+" for "+fileName);
+            if (!tmpFile.exists())
+                throw new Exception("getChains left no output for "+fileName);
 
-            // read output
-            infile = IO.openReader(tmpFile.getPath());
+            BufferedReader infile = IO.openReader(tmpFile.getPath());
+            String buffer;
             while ((buffer = infile.readLine()) != null) {
                 StringTokenizer st = new StringTokenizer(buffer,"\t");
                 char c = st.nextToken().charAt(0);
@@ -64,14 +80,24 @@ public class GetChains extends Program {
                 rv.put(new Character(c),chainType);
             }
             infile.close();
-
+        }
+        finally {
             tmpFile.delete();
         }
-        catch (IOException e) {
-            rv = null;
-            e.printStackTrace();
-        }
         return rv;
+    }
+
+    /**
+       As getChainsChecked, but returns null on any failure.
+    */
+    final public static HashMap<Character,String> getChains(String fileName) {
+        try {
+            return getChainsChecked(fileName);
+        }
+        catch (Exception e) {
+            e.printStackTrace();
+            return null;
+        }
     }
 
     /**

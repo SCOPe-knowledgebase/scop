@@ -63,6 +63,32 @@ public class JobDaemon {
     final public static int MAX_TIME_SECONDS = 172800;
 
     /**
+     * max length of the status text recorded for one failure
+     */
+    final public static int MAX_FAILURE_LENGTH = 200;
+
+    /**
+     * max length of the status text kept for a job, over all its
+     * failures (the most recent are kept)
+     */
+    final public static int MAX_STATUS_LENGTH = 1000;
+
+    /**
+     * describe a failure:  class of the exception, its message
+     * (if any) and where it was thrown.  Never null, and at most
+     * MAX_FAILURE_LENGTH long.
+     */
+    final public static String describeFailure(Throwable e) {
+        String rv = e.toString();
+        StackTraceElement[] st = e.getStackTrace();
+        if ((st != null) && (st.length > 0))
+            rv += " at " + st[0];
+        if (rv.length() > MAX_FAILURE_LENGTH)
+            rv = rv.substring(0, MAX_FAILURE_LENGTH);
+        return rv;
+    }
+
+    /**
      * run jobs in their own thread
      */
     static class Job extends Thread {
@@ -193,9 +219,11 @@ public class JobDaemon {
                                                             StringUtil.atoi(arg[0]));
                     break;
                 }
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                // any exception or error is a failure, whatever its
+                // message; status must not be null
                 e.printStackTrace();
-                status = e.getMessage();
+                status = describeFailure(e);
             }
         }
     }
@@ -306,6 +334,8 @@ public class JobDaemon {
                         System.out.println("failed job " + jobID);
                         e.printStackTrace();
                         status += e.getMessage() + "; ";
+                        if (status.length() > MAX_STATUS_LENGTH)
+                            status = status.substring(status.length() - MAX_STATUS_LENGTH);
                         failed = true;
                     }
                     if (failed) {

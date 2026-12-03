@@ -88,16 +88,62 @@ public class MakeNewRAF {
         String xml = rs.getString(1);
         int isRafCalculated = rs.getInt(2);
         if (isRafCalculated == 2) {
-            stmt.close();
-            return;
+            // "in progress" is believed only while another RAF job
+            // for this release is marked as running; the job that
+            // called us is one such row.  Otherwise the state was
+            // left by an attempt that died, and we take over.
+            rs = stmt.executeQuery("select count(*) from job where job_type_id=1 and target_id="+pdbReleaseID+" and running is not null");
+            rs.next();
+            int nRunning = rs.getInt(1);
+            if (nRunning > 1) {
+                stmt.close();
+                throw new Exception("RAF for PDB release "+pdbReleaseID+" is in progress in another job");
+            }
         }
 
         stmt.executeUpdate("update pdb_local set is_raf_calculated=2 where pdb_release_id="+pdbReleaseID);
+        try {
+            calcRAF(pdbReleaseID, xml, stmt);
+        }
+        catch (Exception e) {
+            // a failed attempt must not leave "in progress" behind
+            try {
+                Statement stmt2 = LocalSQL.createStatement();
+                stmt2.executeUpdate("update pdb_local set is_raf_calculated=0 where pdb_release_id="+pdbReleaseID);
+                stmt2.close();
+            }
+            catch (Exception e2) {
+                e2.printStackTrace();
+            }
+            throw e;
+        }
+        stmt.executeUpdate("update pdb_local set is_raf_calculated=1 where pdb_release_id="+pdbReleaseID);
+        stmt.close();
+    }
+
+    /**
+       add chains and RAF lines for an individual PDB release;
+       throws an exception if either script fails.
+    */
+    final private static void calcRAF(int pdbReleaseID,
+                                      String xml,
+                                      Statement stmt) throws Exception {
+        ResultSet rs;
+        if (xml == null)
+            throw new Exception("no XML file for PDB release "+pdbReleaseID);
+
         System.out.println("making RAF for "+xml);
         System.out.flush();
 
         // get all chains
-        HashMap<Character,String> chains = GetChains.getChains(xml);
+        // (throws if the script failed; an empty result means the
+        // script ran to its end and the entry has no usable chain,
+        // which is a normal outcome)
+        HashMap<Character,String> chains = GetChains.getChainsChecked(xml);
+        if (chains.isEmpty()) {
+            System.out.println("no chains with a one-letter id in "+xml);
+            return;
+        }
         if (chains != null) {
             for (Character c : chains.keySet()) {
                 char chain = c.charValue();
@@ -113,7 +159,8 @@ public class MakeNewRAF {
         }
 
         // get all RAF lines
-        Vector<String> raf = XML2RAF.getRAF(xml);
+        // (throws if the script failed)
+        Vector<String> raf = XML2RAF.getRAFChecked(xml);
         if (raf != null) {
             for (String line : raf) {
                 char chain = line.charAt(4);
@@ -176,8 +223,6 @@ public class MakeNewRAF {
                 }
             }
         }
-        stmt.executeUpdate("update pdb_local set is_raf_calculated=1 where pdb_release_id="+pdbReleaseID);
-        stmt.close();
     }
     
     final public static void main(String argv[]) {

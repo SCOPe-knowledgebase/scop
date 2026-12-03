@@ -36,38 +36,62 @@ public class XML2RAF extends Program {
     }
 
     /**
-       Returns a Vector of strings, one per RAF line,
-       or null if failure
+       Returns a Vector of strings, one per RAF line; empty when the
+       script ran to its end and wrote no line.  Throws an Exception
+       when the script did not run, did not exit with status 0, or
+       left no output file.
     */
-    final public static Vector<String> getRAF(String fileName) {
+    final public static Vector<String> getRAFChecked(String fileName) throws Exception {
+        if (fileName == null)
+            throw new Exception("xml2raf: no file name");
         XML2RAF xr = new XML2RAF();
         Vector<String> rv = new Vector<String>();
-        BufferedReader infile;
-        String buffer;
+        File tmpFile = File.createTempFile("x2r",null);
+        tmpFile.delete();
         try {
-            File tmpFile = File.createTempFile("x2r",null);
-            tmpFile.delete();
-
             String[] input = new String[2];
             input[0] = fileName;
             input[1] = tmpFile.getPath();
 
-            xr.run(input);
+            Process p = xr.runBackground(input);
+            int status;
+            try {
+                status = p.waitFor();
+            }
+            catch (InterruptedException e) {
+                p.destroy();
+                Thread.currentThread().interrupt();
+                throw new Exception("xml2raf interrupted for "+fileName);
+            }
+            if (status != 0)
+                throw new Exception("xml2raf exited with status "+status+" for "+fileName);
+            if (!tmpFile.exists())
+                throw new Exception("xml2raf left no output for "+fileName);
 
-            // read output
-            infile = IO.openReader(tmpFile.getPath());
+            BufferedReader infile = IO.openReader(tmpFile.getPath());
+            String buffer;
             while ((buffer = infile.readLine()) != null) {
                 rv.add(buffer);
             }
             infile.close();
-
+        }
+        finally {
             tmpFile.delete();
         }
-        catch (IOException e) {
+        return rv;
+    }
+
+    /**
+       As getRAFChecked, but returns null on any failure.
+    */
+    final public static Vector<String> getRAF(String fileName) {
+        try {
+            return getRAFChecked(fileName);
+        }
+        catch (Exception e) {
             e.printStackTrace();
             return null;
         }
-        return rv;
     }
 
     /**
