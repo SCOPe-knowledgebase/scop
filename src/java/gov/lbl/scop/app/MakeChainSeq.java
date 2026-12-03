@@ -180,7 +180,14 @@ public class MakeChainSeq {
         // LocalSQL.newJob uses LOCK TABLES, which would implicitly commit.
         if (queueDownstream) {
             LocalSQL.newJob(11,downstreamSeqID,pfamReleaseID+"",stmt);
-            LocalSQL.newJob(20,downstreamSeqID,"2 1 3 "+scopReleaseID,stmt);
+            // BLAST results belong to the sequence, not the chain.  A
+            // new chain whose sequence already has results for the same
+            // source, styles and SCOP release uses them: searching
+            // again would delete and re-create those rows under new
+            // ids, and the ASTEROIDS rows of every other chain with
+            // this sequence refer to the old ones.
+            if (!BlastSeqs.hasResults(stmt,downstreamSeqID,2,1,3,scopReleaseID))
+                LocalSQL.newJob(20,downstreamSeqID,"2 1 3 "+scopReleaseID,stmt);
             LocalSQL.newJob(16,downstreamChainID,
                             pfamReleaseID+" "+scopReleaseID,stmt);
         }

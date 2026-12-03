@@ -341,8 +341,6 @@ public class MakePDBSource {
         System.out.println("finding sources for "+xml);
         System.out.flush();
 
-        // JMC 2025-03-27: comment out during new PDB processing due to slowness
-        // stmt.executeUpdate("delete from pdb_chain_source where pdb_chain_id in (select id from pdb_chain where pdb_release_id="+pdbReleaseID+")");
 
         BufferedReader infile = IO.openReader(xml);
         PDBMLHandler h = new PDBMLHandler();
@@ -353,6 +351,13 @@ public class MakePDBSource {
         SAXParser parser = factory.newSAXParser();
 	
         parser.parse(new InputSource(infile), h);
+
+        // the job can run more than once for a release: replace its
+        // chains' sources and genes, don't add to them.  (Joins, not
+        // "in (select ...)", which was too slow and was commented out
+        // on 2025-03-27.)
+        stmt.executeUpdate("delete s from pdb_chain_source s join pdb_chain c on c.id=s.pdb_chain_id where c.pdb_release_id="+pdbReleaseID);
+        stmt.executeUpdate("delete g from pdb_chain_gene g join pdb_chain c on c.id=g.pdb_chain_id where c.pdb_release_id="+pdbReleaseID);
 
         for (String entity : h.chainMap.keySet()) {
             String tmp = h.chainMap.get(entity);

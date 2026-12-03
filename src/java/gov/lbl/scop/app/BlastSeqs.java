@@ -124,6 +124,24 @@ public class BlastSeqs {
     }
 
     /**
+       Are BLAST results stored for this sequence with exactly this
+       source, pair of styles and SCOP version (0 for null)?  A
+       sequence that was searched and had no hit has no rows, and so
+       counts as not having results.
+    */
+    final public static boolean hasResults(Statement stmt,
+                                           int seqID,
+                                           int sourceID,
+                                           int styleID1,
+                                           int styleID2,
+                                           int scopReleaseID) throws Exception {
+        ResultSet rs = stmt.executeQuery("select id from astral_seq_blast where seq1_id="+seqID+" and source_id="+sourceID+" and style1_id="+styleID1+" and style2_id="+styleID2+" and release_id "+(scopReleaseID==0 ? "is null" : "="+scopReleaseID)+" limit 1");
+        boolean rv = rs.next();
+        rs.close();
+        return rv;
+    }
+
+    /**
        Blast a seq against all others of a given type
        in a given SCOP version.  Use 0 for null SCOP version.
     */
