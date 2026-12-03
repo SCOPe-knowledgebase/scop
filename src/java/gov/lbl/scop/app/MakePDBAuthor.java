@@ -126,6 +126,11 @@ public class MakePDBAuthor {
 	
         parser.parse(new InputSource(infile), h);
 
+        // the job can run more than once for a release: replace its
+        // author list, don't add to it (the file was parsed, so the
+        // new list is in hand)
+        stmt.executeUpdate("delete from pdb_release_author where pdb_release_id="+pdbReleaseID);
+
         for (String s : h.authors) {
             // System.out.println("author: "+s);
             if ((s!=null) && (s.length() > 0)) {
