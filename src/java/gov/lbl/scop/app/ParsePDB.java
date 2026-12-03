@@ -457,6 +457,11 @@ public class ParsePDB {
 					
                                         xmlName = fileName.substring(0,pos)+"snapshot/xml-all/"+fileName.substring(pos2-4,pos2)+".xml.gz";
                                         xmlFile = new File(xmlName);
+                                        if (!xmlFile.exists()) {
+                                            // an obsolete entry's XML is in the obsolete tree
+                                            xmlName = fileName.substring(0,pos)+"snapshot/xml-obs-all/"+fileName.substring(pos2-4,pos2)+".xml.gz";
+                                            xmlFile = new File(xmlName);
+                                        }
                                         if (xmlFile.exists()) {
                                             xmlName = StringUtil.replace(xmlFile.getCanonicalPath(),"/mnt/net/imperial.jmcnet/data","");
                                             xmlName = StringUtil.replace(xmlName,"/mnt/net/ipa.jmcnet/data","");
@@ -544,6 +549,11 @@ public class ParsePDB {
 					
                             xmlName = fileName.substring(0,pos)+"snapshot/xml-all/"+fileName.substring(pos2-4,pos2)+".xml.gz";
                             xmlFile = new File(xmlName);
+                            if (!xmlFile.exists()) {
+                                // an obsolete entry's XML is in the obsolete tree
+                                xmlName = fileName.substring(0,pos)+"snapshot/xml-obs-all/"+fileName.substring(pos2-4,pos2)+".xml.gz";
+                                xmlFile = new File(xmlName);
+                            }
                             if (xmlFile.exists()) {
                                 xmlName = StringUtil.replace(xmlFile.getCanonicalPath(),"/mnt/net/imperial.jmcnet/data","");
                                 xmlName = StringUtil.replace(xmlName,"/mnt/net/ipa.jmcnet/data","");
