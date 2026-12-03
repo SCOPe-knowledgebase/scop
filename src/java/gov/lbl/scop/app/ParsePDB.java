@@ -269,6 +269,17 @@ public class ParsePDB {
         stmt.close();
     }
 
+    /**
+       does this release have an XML file recorded?
+    */
+    final public static boolean hasReleaseXML(int releaseID) throws Exception {
+        Statement stmt = LocalSQL.createStatement();
+        ResultSet rs = stmt.executeQuery("select xml_path from pdb_local where pdb_release_id="+releaseID+" and xml_path is not null limit 1");
+        boolean rv = rs.next();
+        stmt.close();
+        return rv;
+    }
+
     // don't update snapshot date, unless there isn't one.
     final public static void setReleaseXML(int releaseID, String fileName) throws Exception {
         Statement stmt = LocalSQL.createStatement();
@@ -454,7 +465,9 @@ public class ParsePDB {
                                         }
                                     }
 
-                                    LocalSQL.newJob(1,relID,null,stmt);
+                                    // RAF is made from the XML; no XML, no RAF job
+                                    if (hasReleaseXML(relID))
+                                        LocalSQL.newJob(1,relID,null,stmt);
                                     LocalSQL.newJob(2,relID,null,stmt);
                                 }
                                 else {
@@ -539,7 +552,9 @@ public class ParsePDB {
                             }
                         }
 
-                        LocalSQL.newJob(1,relID,null,stmt);
+                        // RAF is made from the XML; no XML, no RAF job
+                        if (hasReleaseXML(relID))
+                            LocalSQL.newJob(1,relID,null,stmt);
                         LocalSQL.newJob(2,relID,null,stmt);
                     }
 		    
