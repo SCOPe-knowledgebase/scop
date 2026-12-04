@@ -1,6 +1,6 @@
-#!/lab/bin/perl -w
+#!/lab/bin/perl5.14.1 -w
 #
-#    Copyright (c) 2003-2018, The Regents of the University of California
+#    Copyright (c) 2003-2016, The Regents of the University of California
 #
 #    This program is free software: you can redistribute it and/or
 #    modify it under the terms of the GNU Lesser General Public License
@@ -125,11 +125,13 @@ MAIN:
     my $filename;
 
     # find date
-    open (DATE, "date|");
-    my @makedate = split(/\s+/,<DATE>);
-    $makedate[2] = "0".$makedate[2] unless length($makedate[2])==2;
-    my $makedate = $makedate[2] . "-" . (uc $makedate[1]) . "-" . (substr($makedate[5],2,2));
-    close(DATE);
+    # (not from the output of "date":  its format depends on the locale,
+    # and with a 12-hour clock the year field held the time zone, which
+    # gave dates like "16-AUG-T" from 2026-07 to 2026-12)
+    my @now = localtime();
+    my $makedate = sprintf("%02d-%s-%02d", $now[3],
+                           (qw(JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC))[$now[4]],
+                           $now[5] % 100);
 
     my @entries;
     my ($revdat, $headdate);
