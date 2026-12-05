@@ -753,7 +753,29 @@ public class PromoteASTEROIDS {
     final private static void beginTransaction() throws Exception {
         if (!autoCommitIsOn())
             throw new Exception("already in a transaction");
+        snapshotIsolation(false);
         LocalSQL.setAutoCommit(false);
+    }
+
+    /**
+       MariaDB 11.6 and later refuse a locking read of a row that was
+       changed after the transaction's first read ("Record has changed
+       since last read"), unless innodb_snapshot_isolation is off.
+       The transactions here end with locking reads of rows that other
+       promotions change all the time (the sunid counter, sibling
+       nodes) and need what is committed now, so it is turned off for
+       them and put back afterwards.  Servers without the variable
+       behave that way already.
+    */
+    final private static void snapshotIsolation(boolean serverDefault) {
+        try {
+            Statement stmt = LocalSQL.createStatement();
+            stmt.executeUpdate("set session innodb_snapshot_isolation="+(serverDefault ? "default" : "off"));
+            stmt.close();
+        }
+        catch (Exception e) {
+            // no such variable
+        }
     }
 
     final private static void commitTransaction() throws Exception {
@@ -765,6 +787,7 @@ public class PromoteASTEROIDS {
             throw e;
         }
         LocalSQL.setAutoCommit(true);
+        snapshotIsolation(true);
     }
 
     /**
@@ -784,6 +807,7 @@ public class PromoteASTEROIDS {
         catch (Exception e) {
             System.out.println("could not turn autocommit on: "+e.getMessage());
         }
+        snapshotIsolation(true);
     }
 
     /**
