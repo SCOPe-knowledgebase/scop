@@ -315,6 +315,7 @@ public class PromoteASTEROIDS {
                                                       newParentID,
                                                       scopMaxReleaseID,
                                                       annotationMethod);
+                    checkCreated(newParentID, "family");
                     stmt.executeUpdate("insert into scop_comment values(null, "+newParentID+", \"not a true family\", 0)");
                     rv.add(new Integer(newParentID));
                 }
@@ -373,6 +374,7 @@ public class PromoteASTEROIDS {
                                                       newParentID,
                                                       scopMaxReleaseID,
                                                       annotationMethod);
+                    checkCreated(newParentID, "protein");
                     stmt.executeUpdate("insert into scop_comment values(null, "+newParentID+", \"not a true protein\", 0)");
                     rv.add(new Integer(newParentID));
                 }
@@ -529,6 +531,7 @@ public class PromoteASTEROIDS {
                                                       newParentID,
                                                       scopMaxReleaseID,
                                                       annotationMethod);
+                    checkCreated(newParentID, "species");
 
                     speciesID = MakeSpecies.processNode(newParentID,
                                                         spDescription);
@@ -551,6 +554,7 @@ public class PromoteASTEROIDS {
                                              newParentID,
                                              scopMaxReleaseID,
                                              annotationMethod);
+            checkCreated(nodeID, "domain");
 
             stmt.executeUpdate("insert into scop_comment values(null, " +
                                nodeID +
@@ -704,6 +708,1161 @@ public class PromoteASTEROIDS {
         }
     }
 
+    // ----------------------------------------------------------------
+    // Finishing a promotion.
+    //
+    // In a weekly update, the nodes of one chain are created in one
+    // transaction (promoteSetInTransaction), and everything derived
+    // from them is made by finishPromotion, which can be run any
+    // number of times.  A node made in a weekly update is finished
+    // when it has a scop_history row of type 12, which is written
+    // last; processChain runs finishPromotion again for a chain that
+    // has domains without one.
+    // ----------------------------------------------------------------
+
+    /**
+       scop_history change type for nodes added in a weekly update
+    */
+    final private static int HISTORY_WEEKLY = 12;
+
+    /**
+       LocalSQL.createNode returns 0 instead of throwing
+    */
+    final private static void checkCreated(int nodeID,
+                                           String what) throws Exception {
+        if (nodeID <= 0)
+            throw new Exception("could not create "+what+" node");
+    }
+
+    final private static boolean autoCommitIsOn() throws Exception {
+        Statement stmt = LocalSQL.createStatement();
+        ResultSet rs = stmt.executeQuery("select @@autocommit");
+        rs.next();
+        boolean rv = (rs.getInt(1)==1);
+        rs.close();
+        stmt.close();
+        return rv;
+    }
+
+    /**
+       Start a transaction on the (only) connection.  Nothing called
+       before commitTransaction may commit:  no LocalSQL.newJob (LOCK
+       TABLES), no LocalSQL.getNextSunid (its procedure starts a
+       transaction of its own), no MakeChainSeq.makeChainSeq, no DDL.
+    */
+    final private static void beginTransaction() throws Exception {
+        if (!autoCommitIsOn())
+            throw new Exception("already in a transaction");
+        LocalSQL.setAutoCommit(false);
+    }
+
+    final private static void commitTransaction() throws Exception {
+        try {
+            LocalSQL.commit();
+        }
+        catch (Exception e) {
+            abortTransaction();
+            throw e;
+        }
+        LocalSQL.setAutoCommit(true);
+    }
+
+    /**
+       Roll back.  Must come before autocommit is turned on again,
+       which would commit instead.
+    */
+    final private static void abortTransaction() {
+        try {
+            LocalSQL.rollback();
+        }
+        catch (Exception e) {
+            System.out.println("rollback failed: "+e.getMessage());
+        }
+        try {
+            LocalSQL.setAutoCommit(true);
+        }
+        catch (Exception e) {
+            System.out.println("could not turn autocommit on: "+e.getMessage());
+        }
+    }
+
+    /**
+       Give the next sunids to nodes that have none, in the order
+       given, as part of the caller's transaction:  if it is rolled
+       back, the sunids are not used up.  The counter row stays
+       locked until the caller commits, so call this last.
+    */
+    final private static void assignSunids(Statement stmt,
+                                           Collection<Integer> nodeIDs) throws Exception {
+        if (nodeIDs.isEmpty())
+            return;
+        if (autoCommitIsOn())
+            throw new Exception("sunids must be assigned inside a transaction");
+
+        ResultSet rs = stmt.executeQuery("select next_sunid from sunid where id=1 for update");
+        int sunid = 0;
+        if (rs.next())
+            sunid = rs.getInt(1);
+        rs.close();
+        if (sunid <= 0)
+            throw new Exception("no next sunid");
+
+        rs = stmt.executeQuery("select id from scop_node where sunid>="+sunid+" limit 1");
+        if (rs.next()) {
+            int nodeID = rs.getInt(1);
+            rs.close();
+            throw new Exception("next sunid "+sunid+" is not above the sunid of node "+nodeID);
+        }
+        rs.close();
+
+        for (Integer nodeID : nodeIDs) {
+            if (stmt.executeUpdate("update scop_node set sunid="+sunid+" where id="+nodeID+" and sunid=0") != 1)
+                throw new Exception("node "+nodeID+" is missing or already has a sunid");
+            sunid++;
+        }
+        if (stmt.executeUpdate("update sunid set next_sunid="+sunid+" where id=1") != 1)
+            throw new Exception("could not store next sunid");
+    }
+
+    /**
+       the first 6 characters of the sids of domains of a PDB chain
+    */
+    final private static String chainSidPrefix(int pdbChainID) throws Exception {
+        Statement stmt = LocalSQL.createStatement();
+        ResultSet rs = stmt.executeQuery("select e.code, c.chain from pdb_entry e, pdb_release r, pdb_chain c where c.id="+pdbChainID+" and c.pdb_release_id=r.id and r.pdb_entry_id=e.id");
+        if (!rs.next()) {
+            rs.close();
+            stmt.close();
+            throw new Exception("PDB chain "+pdbChainID+" not found");
+        }
+        String code = rs.getString(1);
+        String chain = rs.getString(2);
+        rs.close();
+        stmt.close();
+        if ((chain==null) || (chain.length()==0) || (chain.charAt(0)==' '))
+            chain = "_";
+        return ("d"+code+chain.charAt(0)).toLowerCase();
+    }
+
+    /**
+       the numbered sids of a chain, as StableSid.assignNewSid tries them
+    */
+    final private static Vector<String> numberedSids(String prefix) {
+        Vector<String> rv = new Vector<String>();
+        for (int i=1; i<=36; i++) {
+            if (i<=9)
+                rv.add(prefix+i);
+            else
+                rv.add(prefix+(char)((int)'a'-10+i));
+        }
+        return rv;
+    }
+
+    /**
+       StableSid remembers every sid it has given out, for the life
+       of the JVM.  Returns the ones it remembers for a chain, or
+       null if it has not loaded its list yet.
+    */
+    final private static HashSet<String> rememberedSids(String prefix) {
+        if (StableSid.usedSid == null)
+            return null;
+        HashSet<String> rv = new HashSet<String>();
+        for (String sid : numberedSids(prefix))
+            if (StableSid.usedSid.contains(sid))
+                rv.add(sid);
+        return rv;
+    }
+
+    /**
+       After a rollback, make StableSid forget the sids it gave to
+       nodes that no longer exist, so that the next attempt gets the
+       same sids instead of the next free ones.  before is what
+       rememberedSids returned before the transaction.
+    */
+    final private static void forgetSids(String prefix,
+                                         HashSet<String> before) {
+        if (StableSid.usedSid == null)
+            return;
+        if (before == null) {
+            // the list was loaded inside the transaction, and may
+            // include its nodes; have it loaded again when needed
+            StableSid.usedSid = null;
+            return;
+        }
+        for (String sid : numberedSids(prefix))
+            if (!before.contains(sid))
+                StableSid.usedSid.remove(sid);
+    }
+
+    /**
+       Refuse to commit a new family, protein or species that another
+       process created at the same time:  the checks in
+       promoteASTEROID cannot see a node committed after this
+       transaction started.  The read locks, so it sees what is
+       committed now and waits for what is not yet.
+    */
+    final private static void refuseDuplicateNodes(Statement stmt,
+                                                   Collection<Integer> nodeIDs) throws Exception {
+        for (Integer nodeID : nodeIDs) {
+            ResultSet rs = stmt.executeQuery("select parent_node_id, level_id, release_id, description, sccs from scop_node where id="+nodeID);
+            if (!rs.next()) {
+                rs.close();
+                throw new Exception("new node "+nodeID+" not found");
+            }
+            int parentID = rs.getInt(1);
+            int levelID = rs.getInt(2);
+            int scopReleaseID = rs.getInt(3);
+            String description = rs.getString(4);
+            String sccs = rs.getString(5);
+            rs.close();
+            if (levelID >= 8)
+                continue;
+
+            // only the children of the same parent are read and locked
+            PreparedStatement ps = LocalSQL.prepareStatement("select id, sccs from scop_node force index (parent_node_id) where parent_node_id=? and level_id=? and release_id=? and description=? and id!=? lock in share mode");
+            ps.setInt(1, parentID);
+            ps.setInt(2, levelID);
+            ps.setInt(3, scopReleaseID);
+            ps.setString(4, description);
+            ps.setInt(5, nodeID.intValue());
+            rs = ps.executeQuery();
+            int otherID = 0;
+            while (rs.next())
+                if (sccs.equals(rs.getString(2)))
+                    otherID = rs.getInt(1);
+            rs.close();
+            ps.close();
+            if (otherID != 0)
+                throw new Exception("node "+otherID+" was created at the same time as the same node here; nothing was promoted, and the next attempt will use it");
+        }
+    }
+
+    /**
+       Weekly update:  promote the ASTEROIDS of one chain in a single
+       transaction, so that a failure leaves no node at all, and the
+       job can simply be run again.  Sunids are assigned at the end,
+       in the order the nodes were created.
+
+       Returns the new node ids (parents before their domain), which
+       may be empty.
+    */
+    final private static Vector<Integer> promoteSetInTransaction(Vector<Integer> asteroidIDs,
+                                                                 int pdbChainID,
+                                                                 int filterLevel,
+                                                                 int annotationMethod) throws Exception {
+        Vector<Integer> newIDs = new Vector<Integer>();
+        String sidPrefix = chainSidPrefix(pdbChainID);
+        HashSet<String> sidsBefore = rememberedSids(sidPrefix);
+
+        beginTransaction();
+        try {
+            // the chain is locked (processChain); make sure that
+            // nobody promoted it before that
+            Statement stmt = LocalSQL.createStatement();
+            ResultSet rs = stmt.executeQuery("select n.id from link_pdb l, scop_node n where l.pdb_chain_id="+pdbChainID+" and l.node_id=n.id and n.release_id="+LocalSQL.getLatestSCOPRelease(false)+" and n.level_id=8 limit 1");
+            if (rs.next()) {
+                int nodeID = rs.getInt(1);
+                rs.close();
+                throw new Exception("PDB chain "+pdbChainID+" already has domain "+nodeID);
+            }
+            rs.close();
+
+            for (Integer asteroidID : asteroidIDs) {
+                System.out.println(" trying ASTEROID "+asteroidID+" "+pdbChainID+" "+filterLevel);
+                // no sunids yet:  LocalSQL.getNextSunid would commit
+                Vector<Integer> promoted = promoteASTEROID(asteroidID.intValue(),
+                                                           pdbChainID,
+                                                           filterLevel,
+                                                           false,
+                                                           false,
+                                                           annotationMethod);
+                if ((promoted != null) && (promoted.size() > 0))
+                    newIDs.addAll(promoted);
+            }
+            if (newIDs.size() > 0) {
+                refuseDuplicateNodes(stmt, newIDs);
+                assignSunids(stmt, newIDs);
+            }
+            stmt.close();
+        }
+        catch (Throwable t) {
+            abortTransaction();
+            forgetSids(sidPrefix, sidsBefore);
+            throw t;
+        }
+        try {
+            commitTransaction();
+        }
+        catch (Exception e) {
+            forgetSids(sidPrefix, sidsBefore);
+            throw e;
+        }
+        return newIDs;
+    }
+
+    /**
+       PDB chain of the RAF entry of an ASTRAL chain, or 0
+    */
+    final private static int pdbChainOfAstralChain(Statement stmt,
+                                                   int astralChainID) throws Exception {
+        int rv = 0;
+        ResultSet rs = stmt.executeQuery("select r.pdb_chain_id from raf r, astral_chain ac where ac.id="+astralChainID+" and ac.raf_id=r.id");
+        if (rs.next())
+            rv = rs.getInt(1);
+        rs.close();
+        return rv;
+    }
+
+    /**
+       The first node added to a release by a weekly update, or 0 if
+       there is none.  The nodes made when the release was built have
+       lower ids, and no history row of type 12.
+    */
+    final private static int firstWeeklyNode(Statement stmt,
+                                             int scopReleaseID) throws Exception {
+        ResultSet rs = stmt.executeQuery("select min(old_node_id) from scop_history where release_id="+scopReleaseID+" and change_type_id="+HISTORY_WEEKLY);
+        rs.next();
+        int rv = rs.getInt(1);
+        rs.close();
+        return rv;
+    }
+
+    final private static boolean hasWeeklyHistory(Statement stmt,
+                                                  int nodeID,
+                                                  int scopReleaseID) throws Exception {
+        ResultSet rs = stmt.executeQuery("select id from scop_history where old_node_id="+nodeID+" and change_type_id="+HISTORY_WEEKLY+" and release_id="+scopReleaseID+" limit 1");
+        boolean rv = rs.next();
+        rs.close();
+        return rv;
+    }
+
+    /**
+       Domains of a PDB chain that a weekly update created and did
+       not finish:  in this release, not older than the first node
+       of a weekly update (firstNodeID; none if 0), made by an
+       automated method (curation types 3 to 7), and without a
+       history row of type 12.  In order of id.
+    */
+    final private static Vector<Integer> unfinishedDomains(Statement stmt,
+                                                           int pdbChainID,
+                                                           int scopReleaseID,
+                                                           int firstNodeID) throws Exception {
+        Vector<Integer> rv = new Vector<Integer>();
+        if (firstNodeID <= 0)
+            return rv;
+        ResultSet rs = stmt.executeQuery("select n.id from link_pdb l, scop_node n where l.pdb_chain_id="+pdbChainID+" and l.node_id=n.id and n.release_id="+scopReleaseID+" and n.level_id=8 and n.id>="+firstNodeID+" and n.curation_type_id between 3 and 7 and not exists (select h.id from scop_history h where h.old_node_id=n.id and h.change_type_id="+HISTORY_WEEKLY+" and h.release_id="+scopReleaseID+") order by n.id");
+        while (rs.next())
+            rv.add(new Integer(rs.getInt(1)));
+        rs.close();
+        return rv;
+    }
+
+    /**
+       Quick test before unfinishedDomains, which needs
+       firstWeeklyNode:  does the chain have any domain in the
+       release without a history row of type 12?
+    */
+    final private static boolean hasDomainWithoutHistory(Statement stmt,
+                                                         int pdbChainID,
+                                                         int scopReleaseID) throws Exception {
+        ResultSet rs = stmt.executeQuery("select n.id from link_pdb l, scop_node n where l.pdb_chain_id="+pdbChainID+" and l.node_id=n.id and n.release_id="+scopReleaseID+" and n.level_id=8 and not exists (select h.id from scop_history h where h.old_node_id=n.id and h.change_type_id="+HISTORY_WEEKLY+" and h.release_id="+scopReleaseID+") limit 1");
+        boolean rv = rs.next();
+        rs.close();
+        return rv;
+    }
+
+    final private static int countDomainSeqs(Statement stmt,
+                                             int nodeID) throws Exception {
+        ResultSet rs = stmt.executeQuery("select count(*) from astral_domain where node_id="+nodeID);
+        rs.next();
+        int rv = rs.getInt(1);
+        rs.close();
+        return rv;
+    }
+
+    /**
+       Domains without domain sequences.  A domain of one chain has
+       two (ATOM and SEQRES), made together; any other number is
+       refused.
+    */
+    final private static Vector<Integer> domainsWithoutSeqs(Statement stmt,
+                                                            Collection<Integer> nodeIDs) throws Exception {
+        Vector<Integer> rv = new Vector<Integer>();
+        for (Integer nodeID : nodeIDs) {
+            int nSeqs = countDomainSeqs(stmt, nodeID.intValue());
+            if (nSeqs == 0)
+                rv.add(nodeID);
+            else if (nSeqs != 2)
+                throw new Exception("node "+nodeID+" has "+nSeqs+" domain sequences instead of 2");
+        }
+        return rv;
+    }
+
+    final private static boolean anyDomainSeqs(Statement stmt,
+                                               Collection<Integer> nodeIDs) throws Exception {
+        for (Integer nodeID : nodeIDs)
+            if (countDomainSeqs(stmt, nodeID.intValue()) > 0)
+                return true;
+        return false;
+    }
+
+    /**
+       Let only one process at a time promote or finish the domains
+       of a PDB chain.  This is a named lock of the database server,
+       not a lock on any row:  it holds up nothing else, does not
+       end a transaction, and is given up if the connection is lost.
+       Take it outside a transaction, so that what is read afterwards
+       includes what the previous holder did.
+    */
+    final private static void lockChain(int pdbChainID) throws Exception {
+        if (!autoCommitIsOn())
+            throw new Exception("chain must be locked outside a transaction");
+        Statement stmt = LocalSQL.createStatement();
+        ResultSet rs = stmt.executeQuery("select get_lock('scop.promote."+pdbChainID+"', 10)");
+        rs.next();
+        boolean locked = (rs.getInt(1)==1);
+        rs.close();
+        stmt.close();
+        if (!locked)
+            throw new Exception("another process is promoting PDB chain "+pdbChainID);
+    }
+
+    final private static void unlockChain(int pdbChainID) {
+        try {
+            Statement stmt = LocalSQL.createStatement();
+            ResultSet rs = stmt.executeQuery("select release_lock('scop.promote."+pdbChainID+"')");
+            rs.close();
+            stmt.close();
+        }
+        catch (Exception e) {
+            System.out.println("could not unlock PDB chain "+pdbChainID+": "+e.getMessage());
+        }
+    }
+
+    /**
+       ATOM chain sequence of a RAF entry, or 0
+    */
+    final private static int atomChainOfRAF(Statement stmt,
+                                            int rafID) throws Exception {
+        int rv = 0;
+        ResultSet rs = stmt.executeQuery("select id from astral_chain where source_id=1 and raf_id="+rafID);
+        if (rs.next())
+            rv = rs.getInt(1);
+        rs.close();
+        return rv;
+    }
+
+    /**
+       does a node have a registered PDB-style file that exists?
+    */
+    final private static boolean hasPDBStyle(Statement stmt,
+                                             int nodeID) throws Exception {
+        boolean rv = false;
+        ResultSet rs = stmt.executeQuery("select file_path from scop_node_pdbstyle where node_id="+nodeID);
+        if (rs.next())
+            rv = (new java.io.File(rs.getString(1))).exists();
+        rs.close();
+        return rv;
+    }
+
+    /**
+       does a node have its main thumbnail, which is set last?
+    */
+    final private static boolean hasThumbnail(Statement stmt,
+                                              int nodeID) throws Exception {
+        ResultSet rs = stmt.executeQuery("select node_id from scop_node_thumbnail where main is not null and node_id="+nodeID);
+        boolean rv = rs.next();
+        rs.close();
+        return rv;
+    }
+
+    /**
+       representative domain of a node, or 0
+    */
+    final private static int repOf(Statement stmt,
+                                   int nodeID) throws Exception {
+        int rv = 0;
+        ResultSet rs = stmt.executeQuery("select rep_node_id from scop_subset_level where level_node_id="+nodeID+" order by rep_node_id limit 1");
+        if (rs.next())
+            rv = rs.getInt(1);
+        rs.close();
+        return rv;
+    }
+
+    /**
+       older node with the same parent and description, or 0
+    */
+    final private static int duplicateOf(Statement stmt,
+                                         int nodeID) throws Exception {
+        int rv = 0;
+        ResultSet rs = stmt.executeQuery("select n1.id from scop_node n1, scop_node n2 where n1.release_id=n2.release_id and n1.id<n2.id and n1.level_id=n2.level_id and n1.parent_node_id=n2.parent_node_id and n1.description=n2.description and n2.id="+nodeID+" order by n1.id asc limit 1");
+        if (rs.next())
+            rv = rs.getInt(1);
+        rs.close();
+        return rv;
+    }
+
+    /**
+       Is a family, protein or species one that a weekly update
+       created and may not have finished?  Either it was created just
+       now (seed), or it is not older than the first node of a weekly
+       update and lacks its history row or its representative.
+    */
+    final private static boolean isNewParent(Statement stmt,
+                                             int nodeID,
+                                             int scopReleaseID,
+                                             Collection<Integer> seed,
+                                             int firstNodeID) throws Exception {
+        if ((seed != null) && (seed.contains(new Integer(nodeID))))
+            return true;
+        if ((firstNodeID <= 0) || (nodeID < firstNodeID))
+            return false;
+        if (LocalSQL.getSCOPRelease(nodeID) != scopReleaseID)
+            return false;
+        return ((!hasWeeklyHistory(stmt, nodeID, scopReleaseID)) ||
+                (repOf(stmt, nodeID)==0));
+    }
+
+    /**
+       Add the weekly-update history row of a node, unless it has
+       one.  The node's row is locked meanwhile, so that two
+       processes finishing the same node cannot both add it.
+       Returns whether the row was added.
+    */
+    final private static boolean addWeeklyHistory(int nodeID,
+                                                  int scopReleaseID) throws Exception {
+        boolean rv = false;
+        Statement stmt = LocalSQL.createStatement();
+        beginTransaction();
+        try {
+            ResultSet rs = stmt.executeQuery("select id from scop_node where id="+nodeID+" for update");
+            if (!rs.next()) {
+                rs.close();
+                throw new Exception("node "+nodeID+" not found");
+            }
+            rs.close();
+            rs = stmt.executeQuery("select id from scop_history where old_node_id="+nodeID+" and change_type_id="+HISTORY_WEEKLY+" and release_id="+scopReleaseID+" limit 1 lock in share mode");
+            if (!rs.next()) {
+                rs.close();
+                stmt.executeUpdate("insert into scop_history values (null, "+nodeID+", null, "+scopReleaseID+", "+HISTORY_WEEKLY+", now())");
+                rv = true;
+            }
+            else
+                rs.close();
+        }
+        catch (Throwable t) {
+            abortTransaction();
+            throw t;
+        }
+        commitTransaction();
+        stmt.close();
+        return rv;
+    }
+
+    /**
+       Make a domain the representative of a family, protein or
+       species that has none.  Returns the representative.
+    */
+    final private static int addRep(int domainID,
+                                    int levelNodeID) throws Exception {
+        int rv = 0;
+        Statement stmt = LocalSQL.createStatement();
+        beginTransaction();
+        try {
+            ResultSet rs = stmt.executeQuery("select id from scop_node where id="+levelNodeID+" for update");
+            if (!rs.next()) {
+                rs.close();
+                throw new Exception("node "+levelNodeID+" not found");
+            }
+            rs.close();
+            rs = stmt.executeQuery("select rep_node_id from scop_subset_level where level_node_id="+levelNodeID+" order by rep_node_id limit 1 lock in share mode");
+            if (rs.next()) {
+                rv = rs.getInt(1);
+                rs.close();
+            }
+            else {
+                rs.close();
+                stmt.executeUpdate("insert into scop_subset_level values ("+domainID+", "+levelNodeID+")");
+                rv = domainID;
+            }
+        }
+        catch (Throwable t) {
+            abortTransaction();
+            throw t;
+        }
+        commitTransaction();
+        stmt.close();
+        return rv;
+    }
+
+    /**
+       one line describing a node
+    */
+    final private static String nodeLabel(Statement stmt,
+                                          int nodeID) throws Exception {
+        String rv = "node "+nodeID;
+        ResultSet rs = stmt.executeQuery("select sid, sunid, sccs, level_id from scop_node where id="+nodeID);
+        if (rs.next()) {
+            if (rs.getString(1) != null)
+                rv += " "+rs.getString(1);
+            rv += " sunid "+rs.getInt(2)+" "+rs.getString(3);
+            if (rs.getInt(4) != 8)
+                rv += " level "+rs.getInt(4);
+        }
+        else
+            rv += " (not found)";
+        rs.close();
+        return rv;
+    }
+
+    /**
+       Dry run:  what finishPromotion would still do for a domain
+    */
+    final private static String missingForDomain(Statement stmt,
+                                                 int nodeID,
+                                                 int pdbEntryID,
+                                                 int scopReleaseID,
+                                                 Collection<Integer> seed,
+                                                 int firstNodeID) throws Exception {
+        String rv = "";
+        ResultSet rs;
+
+        int nSeqs = countDomainSeqs(stmt, nodeID);
+        if (nSeqs == 0)
+            rv += ", domain seqs, pdbstyle";
+        else if (nSeqs != 2)
+            rv += ", (REFUSED: "+nSeqs+" domain seqs instead of 2)";
+        else if (!hasPDBStyle(stmt, nodeID)) {
+            // made only for domains with observed residues
+            rs = stmt.executeQuery("select d.id from astral_domain d, astral_seq s where d.seq_id=s.id and length(s.seq) > 0 and d.source_id=2 and (d.style_id=1 or d.style_id=3) and d.node_id="+nodeID);
+            if (rs.next())
+                rv += ", pdbstyle";
+            rs.close();
+        }
+        if (!hasThumbnail(stmt, nodeID))
+            rv += ", thumbnail";
+
+        for (int levelID = 5; levelID <= 7; levelID++) {
+            int parentID = LocalSQL.findParent(nodeID, levelID);
+            if ((parentID == 0) ||
+                (!isNewParent(stmt, parentID, scopReleaseID, seed, firstNodeID)))
+                continue;
+            int mergeID = duplicateOf(stmt, parentID);
+            if (mergeID != 0) {
+                rv += ", merge of "+parentID+" into "+mergeID;
+                continue;
+            }
+            int repID = repOf(stmt, parentID);
+            if (repID == 0)
+                rv += ", rep and thumbnails of "+parentID;
+            else if ((repID == nodeID) && (!hasThumbnail(stmt, parentID)))
+                rv += ", thumbnails of "+parentID;
+        }
+
+        rs = stmt.executeQuery("select id from aerospaci where pdb_entry_id="+pdbEntryID+" and release_id="+scopReleaseID);
+        if (!rs.next())
+            rv += ", spaci";
+        rs.close();
+
+        rv += missingIndexAndHistory(stmt, nodeID, scopReleaseID);
+        return rv;
+    }
+
+    final private static String missingIndexAndHistory(Statement stmt,
+                                                       int nodeID,
+                                                       int scopReleaseID) throws Exception {
+        String rv = "";
+        ResultSet rs = stmt.executeQuery("select node_id from scop_index_node where node_id="+nodeID);
+        if (!rs.next())
+            rv += ", index";
+        rs.close();
+        rs = stmt.executeQuery("select t.sunid from scop_api_search_target t, scop_node n where n.id="+nodeID+" and t.release_id=n.release_id and t.target_kind='node' and t.target_public_id=cast(n.sunid as char)");
+        if (!rs.next())
+            rv += ", api index";
+        rs.close();
+        if (!hasWeeklyHistory(stmt, nodeID, scopReleaseID))
+            rv += ", history";
+        return rv;
+    }
+
+    /**
+       Finish one domain:  everything that is made from the node and
+       its domain sequences.  Each step either checks whether it is
+       needed or replaces what an earlier run made.  Returns a
+       description of what was done.
+    */
+    final private static String finishDomain(Statement stmt,
+                                             int nodeID,
+                                             int pdbEntryID,
+                                             int scopReleaseID,
+                                             Collection<Integer> seed,
+                                             int firstNodeID) throws Exception {
+        String rv = "";
+        ResultSet rs;
+
+        // autogenerate comments (replaces the autogenerated ones)
+        MakeAutoComments.makeComments(nodeID);
+
+        // make PDB-style files (the file is registered when complete)
+        if (!hasPDBStyle(stmt, nodeID)) {
+            Vector<Integer> domainIDs = new Vector<Integer>();
+            rs = stmt.executeQuery("select d.id from astral_domain d, scop_node n, astral_seq s where d.seq_id=s.id and d.node_id=n.id and length(s.seq) > 0 and d.source_id=2 and (d.style_id=1 or d.style_id=3) and n.id="+nodeID);
+            while (rs.next())
+                domainIDs.add(new Integer(rs.getInt(1)));
+            rs.close();
+            for (Integer domainID : domainIDs) {
+                MakePDBStyle.makePDBStyle(domainID.intValue());
+                rv += ", pdbstyle";
+            }
+        }
+
+        // make thumbnail.  Not again when complete:  that would
+        // replace the images, and unlink them from the nodes that
+        // this domain represents.
+        if (!hasThumbnail(stmt, nodeID)) {
+            MakeThumbnails.makeThumbnail(nodeID,true);
+            rv += ", thumbnail";
+        }
+
+        // promote thumbnail to new parents,
+        // fill in representative subset data
+        // merges duplicate nodes that can be created
+        // due to race condition
+        for (int levelID = 5; levelID <= 7; levelID++) {
+            int parentID = LocalSQL.findParent(nodeID, levelID);
+            if (parentID == 0)
+                throw new Exception("node "+nodeID+" has no parent at level "+levelID);
+            if (!isNewParent(stmt, parentID, scopReleaseID, seed, firstNodeID))
+                continue;
+
+            // check for duplicate descriptions
+            int mergeID = duplicateOf(stmt, parentID);
+            if (mergeID != 0) {
+                // children moved and node deleted, or neither
+                beginTransaction();
+                try {
+                    ManualEdit.mergeNode(parentID, mergeID, false);
+                }
+                catch (Throwable t) {
+                    abortTransaction();
+                    throw t;
+                }
+                commitTransaction();
+                rv += ", merged "+parentID+" into "+mergeID;
+            }
+            else {
+                // if we merged, there is already a rep for other clade.
+                // if not, we might need to make one
+                int repID = repOf(stmt, parentID);
+                if (repID == 0) {
+                    // only make rep if not already one
+                    repID = addRep(nodeID, parentID);
+                    if (repID == nodeID)
+                        rv += ", rep of "+parentID;
+                }
+                if ((repID == nodeID) && (!hasThumbnail(stmt, parentID))) {
+                    MakeThumbnails.copyRepThumbnails(nodeID, parentID);
+                    rv += ", thumbnails of "+parentID;
+                }
+            }
+        }
+
+        // SPACI (only if the entry has none in this release)
+        if (FreezeSPACI.addSPACI(pdbEntryID,
+                                 scopReleaseID,
+                                 true) != null)
+            rv += ", spaci";
+
+        // add to index (replaces the node's entries)
+        MakeIndex.indexNode(nodeID);
+        MakeAPISearchIndex.indexNode(nodeID);
+        rv += ", index";
+
+        // add to history, last
+        if (addWeeklyHistory(nodeID, scopReleaseID))
+            rv += ", history";
+        return rv;
+    }
+
+    /**
+       Weekly update:  finish the promotion of the domains of one PDB
+       chain.  Freezes the chain's RAF and makes its chain sequences,
+       splits off tag domains, then for every unfinished domain makes
+       domain sequences, comments, PDB-style file, thumbnails,
+       representatives of new parents, SPACI, search indexes and
+       finally the history row; then indexes the new parents and
+       adds their history rows.
+
+       Safe to run again after a failure at any point, and for a
+       chain that is already finished (does nothing).  Works on:
+       - seed:  the nodes that were just created (may be null)
+       - domains of this chain that a weekly update created and that
+       have no history row of type 12 (see unfinishedDomains)
+       - their families, proteins and species that are new in the
+       same sense (see isNewParent)
+
+       Nodes with ids up to afterNodeID are never taken as created
+       by a weekly update (0:  only the history decides).  It is
+       needed only in a release that has no history row of type 12
+       yet, and can otherwise only narrow the choice.
+
+       If dryRun, changes nothing and prints what is missing.
+
+       Returns the number of nodes that were (or would be) worked on.
+    */
+    final public static int finishPromotion(int pdbChainID,
+                                            int scopReleaseID,
+                                            Collection<Integer> seed,
+                                            int afterNodeID,
+                                            boolean dryRun) throws Exception {
+        if (dryRun)
+            return finishPromotionLocked(pdbChainID, scopReleaseID, seed, afterNodeID, true);
+        lockChain(pdbChainID);
+        try {
+            return finishPromotionLocked(pdbChainID, scopReleaseID, seed, afterNodeID, false);
+        }
+        finally {
+            unlockChain(pdbChainID);
+        }
+    }
+
+    /**
+       finishPromotion, for a caller that has locked the chain
+    */
+    final private static int finishPromotionLocked(int pdbChainID,
+                                                   int scopReleaseID,
+                                                   Collection<Integer> seed,
+                                                   int afterNodeID,
+                                                   boolean dryRun) throws Exception {
+        Statement stmt = LocalSQL.createStatement();
+        ResultSet rs;
+
+        if ((scopReleaseID != LocalSQL.getLatestSCOPRelease(false)) ||
+            (scopReleaseID != LocalSQL.getLatestSCOPRelease(true)))
+            throw new Exception("release "+scopReleaseID+" is not open to weekly updates");
+
+        int firstNodeID = firstWeeklyNode(stmt, scopReleaseID);
+        if ((afterNodeID > 0) &&
+            ((firstNodeID == 0) || (afterNodeID+1 > firstNodeID)))
+            firstNodeID = afterNodeID+1;
+
+        rs = stmt.executeQuery("select r.pdb_entry_id, e.code, c.chain from pdb_entry e, pdb_release r, pdb_chain c where c.id="+pdbChainID+" and c.pdb_release_id=r.id and r.pdb_entry_id=e.id");
+        if (!rs.next()) {
+            rs.close();
+            throw new Exception("PDB chain "+pdbChainID+" not found");
+        }
+        int pdbEntryID = rs.getInt(1);
+        String chainName = rs.getString(2)+rs.getString(3);
+        rs.close();
+
+        // the unfinished domains of this chain
+        TreeSet<Integer> todo = new TreeSet<Integer>(unfinishedDomains(stmt,
+                                                                       pdbChainID,
+                                                                       scopReleaseID,
+                                                                       firstNodeID));
+        if (seed != null) {
+            for (Integer nodeID : seed) {
+                if (LocalSQL.getLevel(nodeID.intValue()) != 8)
+                    continue;
+                rs = stmt.executeQuery("select node_id from link_pdb where node_id="+nodeID+" and pdb_chain_id="+pdbChainID);
+                if (!rs.next()) {
+                    rs.close();
+                    throw new Exception("new node "+nodeID+" is not a domain of PDB chain "+pdbChainID);
+                }
+                rs.close();
+                if (!hasWeeklyHistory(stmt, nodeID.intValue(), scopReleaseID))
+                    todo.add(nodeID);
+            }
+        }
+
+        // every domain of this chain must be from a weekly update,
+        // and the unfinished ones must be automated
+        Vector<Integer> allDomains = new Vector<Integer>();
+        rs = stmt.executeQuery("select n.id, n.curation_type_id, n.sunid, n.sccs from link_pdb l, scop_node n where l.pdb_chain_id="+pdbChainID+" and l.node_id=n.id and n.release_id="+scopReleaseID+" and n.level_id=8 order by n.id");
+        String problem = null;
+        while (rs.next()) {
+            Integer nodeID = new Integer(rs.getInt(1));
+            int curationID = rs.getInt(2);
+            int sunid = rs.getInt(3);
+            String sccs = rs.getString(4);
+            allDomains.add(nodeID);
+            if (!todo.contains(nodeID))
+                continue;
+            if ((curationID < 3) || (curationID > 7))
+                problem = "unfinished node "+nodeID+" has curation type "+curationID+", not one of an automated promotion";
+            // only a tag domain is created before it gets its sunid
+            if ((sunid == 0) && ((curationID != 7) || (!"l.1.1.1".equals(sccs))))
+                problem = "unfinished node "+nodeID+" has no sunid";
+        }
+        rs.close();
+        if (problem != null)
+            throw new Exception(problem);
+        if (todo.isEmpty()) {
+            System.out.println("chain "+chainName+" ("+pdbChainID+"): nothing to finish");
+            stmt.close();
+            return 0;
+        }
+        for (Integer nodeID : allDomains) {
+            if ((!todo.contains(nodeID)) &&
+                (!hasWeeklyHistory(stmt, nodeID.intValue(), scopReleaseID)))
+                throw new Exception("chain "+chainName+" has domain "+nodeID+" that is not from a weekly update, besides unfinished domains");
+        }
+
+        System.out.println("chain "+chainName+" ("+pdbChainID+"): "+(dryRun ? "would finish " : "finishing ")+todo.size()+" of "+allDomains.size()+" domains");
+
+        // freeze RAF, if not frozen, and make new chain seqs for it.
+        // makeChainSeq makes all the chain's sequences or none, and
+        // changes nothing if they exist.
+        int rafID = LocalSQL.findRAF(pdbChainID, scopReleaseID);
+        boolean frozeRAF = false;
+        if (rafID == 0) {
+            if (dryRun)
+                System.out.println("  missing: frozen RAF, chain seqs");
+            else {
+                rafID = FreezeRAF.addRAF(pdbChainID, scopReleaseID);
+                if (rafID == 0)
+                    throw new Exception("could not freeze RAF of PDB chain "+pdbChainID);
+                frozeRAF = true;
+                System.out.println("  froze RAF "+rafID);
+            }
+        }
+        int atomChainID = 0;
+        if (rafID != 0) {
+            atomChainID = atomChainOfRAF(stmt, rafID);
+            if (dryRun) {
+                if (atomChainID == 0)
+                    System.out.println("  missing: chain seqs of RAF "+rafID);
+            }
+            else if (frozeRAF || (atomChainID == 0)) {
+                MakeChainSeq.makeChainSeq(rafID);
+                atomChainID = atomChainOfRAF(stmt, rafID);
+                if (atomChainID == 0)
+                    throw new Exception("no ATOM chain sequence for RAF "+rafID);
+            }
+        }
+
+        // Tags are split off before the first domain sequences are
+        // made, in the same transaction; so if any domain of the
+        // chain has sequences, that was done, and is not done again.
+        boolean splitTags = !anyDomainSeqs(stmt, allDomains);
+
+        if (dryRun) {
+            if (splitTags)
+                System.out.println("  missing: search for tag domains (may change domain boundaries and add tag domains)");
+            for (Integer nodeID : todo)
+                System.out.println("  "+nodeLabel(stmt, nodeID.intValue())+": missing: auto comments (always remade)"+
+                                   missingForDomain(stmt,
+                                                    nodeID.intValue(),
+                                                    pdbEntryID,
+                                                    scopReleaseID,
+                                                    seed,
+                                                    firstNodeID));
+            int n = todo.size();
+            for (Integer parentID : unfinishedParents(stmt, todo, scopReleaseID, seed, firstNodeID)) {
+                System.out.println("  "+nodeLabel(stmt, parentID.intValue())+": missing"+
+                                   missingIndexAndHistory(stmt,
+                                                          parentID.intValue(),
+                                                          scopReleaseID).substring(1));
+                n++;
+            }
+            stmt.close();
+            return n;
+        }
+
+        // split off tags from ATOM chain seq, and make ASTRAL domains
+        Vector<Integer> needSeqs = domainsWithoutSeqs(stmt, todo);
+        if (splitTags || (needSeqs.size() > 0)) {
+            String sidPrefix = chainSidPrefix(pdbChainID);
+            HashSet<String> sidsBefore = rememberedSids(sidPrefix);
+            TreeSet<Integer> tagDomains = new TreeSet<Integer>();
+            beginTransaction();
+            try {
+                // look again, inside the transaction
+                splitTags = !anyDomainSeqs(stmt, allDomains);
+                needSeqs = domainsWithoutSeqs(stmt, todo);
+
+                if (splitTags) {
+                    FindTags.startLiveChanges();
+                    tagDomains.addAll(FindTags.splitTagDomains(atomChainID));
+                    for (Integer nodeID : tagDomains) {
+                        checkCreated(nodeID.intValue(), "tag domain");
+                        needSeqs.add(nodeID);
+                    }
+                }
+                for (Integer nodeID : needSeqs) {
+                    rs = stmt.executeQuery("select sid, (select count(*) from link_pdb l where l.node_id=n.id) from scop_node n where n.id="+nodeID);
+                    if (!rs.next()) {
+                        rs.close();
+                        throw new Exception("node "+nodeID+" not found");
+                    }
+                    String sid = rs.getString(1);
+                    int nChains = rs.getInt(2);
+                    rs.close();
+                    if ((sid == null) || (sid.indexOf('.') > -1) || (nChains != 1))
+                        throw new Exception("node "+nodeID+" is not a domain of a single chain");
+                    MakeDomainSeq.makeDomainSeqs(nodeID.intValue(),false);
+                    if (countDomainSeqs(stmt, nodeID.intValue()) != 2)
+                        throw new Exception("node "+nodeID+" did not get 2 domain sequences");
+                }
+                // assign sunids to tag domains
+                Vector<Integer> needSunids = new Vector<Integer>();
+                TreeSet<Integer> candidates = new TreeSet<Integer>(todo);
+                candidates.addAll(tagDomains);
+                for (Integer nodeID : candidates)
+                    if (LocalSQL.getSunid(nodeID.intValue()) == 0)
+                        needSunids.add(nodeID);
+                assignSunids(stmt, needSunids);
+            }
+            catch (Throwable t) {
+                abortTransaction();
+                forgetSids(sidPrefix, sidsBefore);
+                throw t;
+            }
+            try {
+                commitTransaction();
+            }
+            catch (Exception e) {
+                forgetSids(sidPrefix, sidsBefore);
+                throw e;
+            }
+            for (Integer nodeID : tagDomains)
+                System.out.println("  "+nodeLabel(stmt, nodeID.intValue())+": new tag domain");
+            if (needSeqs.size() > 0)
+                System.out.println("  made domain seqs for "+needSeqs);
+            // add tag domains to set for further processing
+            todo.addAll(tagDomains);
+        }
+
+        // do things on each newly promoted domain:
+        for (Integer nodeID : todo)
+            System.out.println("  "+nodeLabel(stmt, nodeID.intValue())+": comments"+
+                               finishDomain(stmt,
+                                            nodeID.intValue(),
+                                            pdbEntryID,
+                                            scopReleaseID,
+                                            seed,
+                                            firstNodeID));
+
+        // then on their new parents, which could not be finished
+        // before they had their representative
+        int n = todo.size();
+        for (Integer parentID : unfinishedParents(stmt, todo, scopReleaseID, seed, firstNodeID)) {
+            MakeIndex.indexNode(parentID.intValue());
+            MakeAPISearchIndex.indexNode(parentID.intValue());
+            String done = ": index";
+            if (addWeeklyHistory(parentID.intValue(), scopReleaseID))
+                done += ", history";
+            System.out.println("  "+nodeLabel(stmt, parentID.intValue())+done);
+            n++;
+        }
+        stmt.close();
+        return n;
+    }
+
+    /**
+       the new families, proteins and species of some domains that
+       have no history row yet
+    */
+    final private static TreeSet<Integer> unfinishedParents(Statement stmt,
+                                                            Collection<Integer> domainIDs,
+                                                            int scopReleaseID,
+                                                            Collection<Integer> seed,
+                                                            int firstNodeID) throws Exception {
+        TreeSet<Integer> rv = new TreeSet<Integer>();
+        for (Integer nodeID : domainIDs) {
+            for (int levelID = 5; levelID <= 7; levelID++) {
+                int parentID = LocalSQL.findParent(nodeID.intValue(), levelID);
+                if ((parentID != 0) &&
+                    (isNewParent(stmt, parentID, scopReleaseID, seed, firstNodeID)) &&
+                    (!hasWeeklyHistory(stmt, parentID, scopReleaseID)))
+                    rv.add(new Integer(parentID));
+            }
+        }
+        return rv;
+    }
+
+    /**
+       Finish promotions by hand:
+       --complete [--dry-run] [--after-node N] astralChainID ...
+       --complete-all [--dry-run] [--after-node N]
+       The first takes the ids that job 21 gets (optionally with a
+       leading C); the second finds every chain with an unfinished
+       domain in the latest release.  A dry run uses the read-only
+       connection.  Returns the number of chains that failed.
+    */
+    final private static int completeMain(String argv[]) throws Exception {
+        boolean all = argv[0].equals("--complete-all");
+        boolean dryRun = false;
+        int afterNodeID = 0;
+        Vector<Integer> astralChainIDs = new Vector<Integer>();
+        for (int i=1; i<argv.length; i++) {
+            if (argv[i].equals("--dry-run"))
+                dryRun = true;
+            else if (argv[i].equals("--after-node") && (i+1 < argv.length))
+                afterNodeID = Integer.parseInt(argv[++i]);
+            else if (argv[i].startsWith("-"))
+                throw new Exception("unknown option "+argv[i]);
+            else
+                astralChainIDs.add(new Integer(Integer.parseInt(argv[i].startsWith("C") ? argv[i].substring(1) : argv[i])));
+        }
+        if (all != astralChainIDs.isEmpty())
+            throw new Exception("give ASTRAL chain ids with --complete, and none with --complete-all");
+
+        if (dryRun)
+            LocalSQL.connect();
+        else
+            LocalSQL.connectRW();
+        Statement stmt = LocalSQL.createStatement();
+        ResultSet rs;
+
+        int scopReleaseID = LocalSQL.getLatestSCOPRelease(false);
+        if (scopReleaseID != LocalSQL.getLatestSCOPRelease(true))
+            throw new Exception("the latest release is not public; there are no weekly updates");
+
+        Vector<Integer> pdbChainIDs = new Vector<Integer>();
+        if (all) {
+            int firstNodeID = firstWeeklyNode(stmt, scopReleaseID);
+            if ((afterNodeID > 0) &&
+                ((firstNodeID == 0) || (afterNodeID+1 > firstNodeID)))
+                firstNodeID = afterNodeID+1;
+            if (firstNodeID == 0)
+                throw new Exception("release has no weekly update yet; give --after-node");
+            rs = stmt.executeQuery("select distinct l.pdb_chain_id from scop_node n, link_pdb l where n.id>="+firstNodeID+" and n.release_id="+scopReleaseID+" and n.level_id=8 and n.curation_type_id between 3 and 7 and l.node_id=n.id and not exists (select h.id from scop_history h where h.old_node_id=n.id and h.change_type_id="+HISTORY_WEEKLY+" and h.release_id="+scopReleaseID+") order by l.pdb_chain_id");
+            while (rs.next())
+                pdbChainIDs.add(new Integer(rs.getInt(1)));
+            rs.close();
+            System.out.println(pdbChainIDs.size()+" chains have unfinished domains (nodes from "+firstNodeID+")");
+        }
+        else {
+            for (Integer astralChainID : astralChainIDs) {
+                int pdbChainID = pdbChainOfAstralChain(stmt, astralChainID.intValue());
+                if (pdbChainID == 0)
+                    throw new Exception("ASTRAL chain "+astralChainID+" not found");
+                pdbChainIDs.add(new Integer(pdbChainID));
+            }
+        }
+        stmt.close();
+
+        int nFailed = 0;
+        int nNodes = 0;
+        for (Integer pdbChainID : pdbChainIDs) {
+            try {
+                nNodes += finishPromotion(pdbChainID.intValue(),
+                                          scopReleaseID,
+                                          null,
+                                          afterNodeID,
+                                          dryRun);
+            }
+            catch (Exception e) {
+                nFailed++;
+                System.out.println("FAILED PDB chain "+pdbChainID+": "+e);
+                e.printStackTrace();
+            }
+        }
+        System.out.println((dryRun ? "would work on " : "worked on ")+nNodes+" nodes of "+pdbChainIDs.size()+" chains; "+nFailed+" chains failed");
+        return nFailed;
+    }
+
     /**
        Parallel processing of ASTEROIDS.
 
@@ -732,6 +1891,35 @@ public class PromoteASTEROIDS {
                                           int pfamReleaseID,
                                           int scopReleaseID,
                                           int filterLevel) throws Exception {
+        // weekly update:  one process at a time for a chain
+        int lockedChainID = 0;
+        if ((scopReleaseID==LocalSQL.getLatestSCOPRelease(false)) &&
+            (scopReleaseID==LocalSQL.getLatestSCOPRelease(true))) {
+            Statement stmt = LocalSQL.createStatement();
+            lockedChainID = pdbChainOfAstralChain(stmt, astralChainID);
+            stmt.close();
+            if (lockedChainID != 0)
+                lockChain(lockedChainID);
+        }
+        try {
+            processChainLocked(astralChainID,
+                               pfamReleaseID,
+                               scopReleaseID,
+                               filterLevel);
+        }
+        finally {
+            if (lockedChainID != 0)
+                unlockChain(lockedChainID);
+        }
+    }
+
+    /**
+       processChain, with the chain locked if it is a weekly update
+    */
+    final private static void processChainLocked(int astralChainID,
+                                                 int pfamReleaseID,
+                                                 int scopReleaseID,
+                                                 int filterLevel) throws Exception {
         Statement stmt = LocalSQL.createStatement();
         ResultSet rs;
 
@@ -741,6 +1929,28 @@ public class PromoteASTEROIDS {
         if ((latestSCOPRelease==latestPublicSCOPRelease) &&
             (scopReleaseID==latestSCOPRelease))
             isWeeklyUpdate = true;
+
+        // If an earlier run of this job promoted domains from this
+        // chain but failed before finishing them, finish them now
+        // instead of looking at the ASTEROIDS again.
+        if (isWeeklyUpdate) {
+            int pdbChainID = pdbChainOfAstralChain(stmt, astralChainID);
+            if ((pdbChainID != 0) &&
+                (hasDomainWithoutHistory(stmt, pdbChainID, scopReleaseID)) &&
+                (unfinishedDomains(stmt,
+                                   pdbChainID,
+                                   scopReleaseID,
+                                   firstWeeklyNode(stmt, scopReleaseID)).size() > 0)) {
+                System.out.println("finishing earlier promotion of chain "+astralChainID);
+                stmt.close();
+                finishPromotionLocked(pdbChainID,
+                                      scopReleaseID,
+                                      null,
+                                      0,
+                                      false);
+                return;
+            }
+        }
 
         // collect ASTEROIDS.
         System.out.println("looking for ASTEROIDS from chain "+astralChainID);
@@ -802,112 +2012,20 @@ public class PromoteASTEROIDS {
         }
 
         // find pdb chain corresponding to this astral chain
-        rs = stmt.executeQuery("select r.pdb_chain_id from raf r, astral_chain ac where ac.id="+astralChainID+" and ac.raf_id=r.id");
-        rs.next();
-        int pdbChainID = rs.getInt(1);
-        rs.close();
-        rs = stmt.executeQuery("select r.pdb_entry_id from pdb_release r, pdb_chain c where c.id="+pdbChainID+" and c.pdb_release_id=r.id");
-        rs.next();
-        int pdbEntryID = rs.getInt(1);
-        rs.close();
-	
-        // freeze RAF, if not frozen, and make new chain seqs for it
-        int rafID = LocalSQL.findRAF(pdbChainID, scopReleaseID);
-        if (rafID==0) {
-            rafID = FreezeRAF.addRAF(pdbChainID, scopReleaseID);
-            MakeChainSeq.makeChainSeq(rafID);
-        }
-
-        // split off tags from ATOM chain seq
-        FindTags.startLiveChanges();
-        rs = stmt.executeQuery("select ac.id from astral_chain ac, raf r where ac.source_id=1 and ac.raf_id="+rafID);
-        rs.next();        
-        HashSet<Integer> tagDomains = FindTags.splitTagDomains(rs.getInt(1));
-        rs.close();
-        // assign sunids to tag domains
-        for (Integer newID : tagDomains) {
-            int nodeID = newID.intValue();
-            stmt.executeUpdate("update scop_node set sunid="+LocalSQL.getNextSunid()+" where id="+nodeID);
-        }
-        // add tag domains to set for further processing
-        newIDs.addAll(tagDomains);
-
-        // do things on each newly promoted node:
-        for (Integer newID : newIDs) {
-            int nodeID = newID.intValue();
-	    
-            rs = stmt.executeQuery("select level_id from scop_node where id="+nodeID);
-            rs.next();
-            int levelID = rs.getInt(1);
-            rs.close();
-	    	    
-            if (levelID==8) {
-                // autogenerate comments
-                MakeAutoComments.makeComments(nodeID);
-
-                // make ASTRAL domains
-                MakeDomainSeq.makeDomainSeqs(nodeID,false);
-
-                // make PDB-style files
-                rs = stmt.executeQuery("select d.id from astral_domain d, scop_node n, astral_seq s where d.seq_id=s.id and d.node_id=n.id and length(s.seq) > 0 and d.source_id=2 and (d.style_id=1 or d.style_id=3) and n.id="+nodeID);
-                while (rs.next()) {
-                    int domainID = rs.getInt(1);
-                    MakePDBStyle.makePDBStyle(domainID);
-                }
-                rs.close();
-
-                // make thumbnail
-                MakeThumbnails.makeThumbnail(nodeID,true);
-
-                // promote thumbnail to parents,
-                // fill in representative subset data
-                // merges duplicate nodes that can be created
-                // due to race condition
-                if (newIDs.size() > 1) {
-                    for (Integer newID2 : newIDs) {
-                        if (LocalSQL.isAncestor(newID2.intValue(),
-                                                newID.intValue())) {
-                            // check for duplicate descriptions
-                            rs = stmt.executeQuery("select n1.id from scop_node n1, scop_node n2 where n1.release_id=n2.release_id and n1.id<n2.id and n1.level_id=n2.level_id and n1.parent_node_id=n2.parent_node_id and n1.description=n2.description and n2.id="+newID2+" order by n1.id asc limit 1");
-                            if (rs.next()) {
-                                int mergeID = rs.getInt(1);
-                                rs.close();
-                                ManualEdit.mergeNode(newID2, mergeID, false);
-                            }
-                            else {
-                                // if we merged, there is already a rep for other clade.
-                                // if not, we might need to make one
-                                rs.close();
-                                rs = stmt.executeQuery("select rep_node_id from scop_subset_level where level_node_id="+newID2);
-                                if (rs.next())
-                                    rs.close();
-                                else {
-                                    // only make rep if not already one
-                                    rs.close();
-                                    stmt.executeUpdate("insert into scop_subset_level values ("+newID+", "+newID2+")");
-                                    MakeThumbnails.copyRepThumbnails(nodeID, newID2.intValue());
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // SPACI
-                FreezeSPACI.addSPACI(pdbEntryID,
-                                     scopReleaseID,
-                                     true);
-            }
-
-            // add to index
-            MakeIndex.indexNode(nodeID);
-            MakeAPISearchIndex.indexNode(nodeID);
-
-            // add to history
-            stmt.executeUpdate("insert into scop_history values (null, "+nodeID+", null, "+scopReleaseID+", 12, now())");
-        }
+        int pdbChainID = pdbChainOfAstralChain(stmt, astralChainID);
         stmt.close();
+        if (pdbChainID == 0)
+            throw new Exception("no PDB chain for ASTRAL chain "+astralChainID);
+
+        // freeze the RAF, split off tags, and make everything
+        // that is derived from the new nodes
+        finishPromotionLocked(pdbChainID,
+                              scopReleaseID,
+                              newIDs,
+                              0,
+                              false);
     }
-    
+
     /**
        process a set of ASTEROIDS belonging to one ASTRAL chain.
 
@@ -1065,16 +2183,25 @@ public class PromoteASTEROIDS {
         System.out.println("working on ASTEROIDS from "+sid);
 
         Vector<Integer> newIDs = new Vector<Integer>();
-        for (Integer asteroidID : asteroidIDs) {
-            System.out.println(" trying ASTEROID "+asteroidID+" "+pdbChainID+" "+filterLevel);
-            Vector<Integer> promoted = promoteASTEROID(asteroidID.intValue(),
-                                                       pdbChainID,
-                                                       filterLevel,
-                                                       false,
-                                                       isWeeklyUpdate,
-                                                       annotationMethod);
-            if ((promoted != null) && (promoted.size() > 0))
-                newIDs.addAll(promoted);
+        if (isWeeklyUpdate) {
+            // all the nodes of this chain, with their sunids, or none
+            newIDs = promoteSetInTransaction(asteroidIDs,
+                                             pdbChainID,
+                                             filterLevel,
+                                             annotationMethod);
+        }
+        else {
+            for (Integer asteroidID : asteroidIDs) {
+                System.out.println(" trying ASTEROID "+asteroidID+" "+pdbChainID+" "+filterLevel);
+                Vector<Integer> promoted = promoteASTEROID(asteroidID.intValue(),
+                                                           pdbChainID,
+                                                           filterLevel,
+                                                           false,
+                                                           isWeeklyUpdate,
+                                                           annotationMethod);
+                if ((promoted != null) && (promoted.size() > 0))
+                    newIDs.addAll(promoted);
+            }
         }
 
         if (newIDs.size()==0)
@@ -1096,6 +2223,22 @@ public class PromoteASTEROIDS {
 
     final public static void main(String argv[]) {
         try {
+            // finish promotions that failed part way
+            if ((argv.length > 0) &&
+                (argv[0].equals("--complete") ||
+                 argv[0].equals("--complete-all")))
+            {
+                int nFailed = 1;
+                try {
+                    nFailed = completeMain(argv);
+                }
+                catch (Exception e) {
+                    System.out.println("Exception: "+e.getMessage());
+                    e.printStackTrace();
+                }
+                System.exit(nFailed==0 ? 0 : 1);
+            }
+
             LocalSQL.connectRW();
             Statement stmt = LocalSQL.createStatement();
             ResultSet rs;
