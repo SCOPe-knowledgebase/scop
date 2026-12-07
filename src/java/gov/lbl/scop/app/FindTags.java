@@ -667,6 +667,35 @@ public class FindTags {
                               1);
         cTag = asTags.getBestMatch(cTag);
 
+        // When the last observed residue is itself in the N-terminal
+        // tag (6iz8 F:  only twelve residues of the His tag have
+        // coordinates), the "C-terminal tag" found above is part of the
+        // N-terminal one.  Join the tag annotations that run on from
+        // the N-terminal tag, and drop a C-terminal tag that is among
+        // them or touches them.
+        if ((nTag != null) && (cTag != null)) {
+            AnnotationRegion rn = nTag.regions.elementAt(0);
+            AnnotationRegion rc = cTag.regions.elementAt(0);
+            int nEnd = rn.start + rn.length - 1;
+            boolean grew = true;
+            while (grew) {
+                grew = false;
+                for (Annotation a : asTags.annotations) {
+                    AnnotationRegion r = a.regions.elementAt(0);
+                    int end = r.start + r.length - 1;
+                    if ((r.start <= nEnd+1) && (end > nEnd)) {
+                        nEnd = end;
+                        grew = true;
+                    }
+                }
+            }
+            if (rc.start <= nEnd+1) {
+                System.out.println("C-terminal tag of "+sid+" is part of its N-terminal tag");
+                cTag = null;
+                rn.length = nEnd - rn.start + 1;
+            }
+        }
+
         // extend annotations to ends of sequence
         if (nTag != null) {
             AnnotationRegion r = nTag.regions.elementAt(0);
