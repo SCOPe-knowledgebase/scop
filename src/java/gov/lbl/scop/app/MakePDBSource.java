@@ -144,7 +144,8 @@ public class MakePDBSource {
                         commonName.put(curEntity, curCom);
                     if (curTax.length() > 0)
                         taxid.put(curEntity, curTax);
-                    if (curStr.length() > 0)
+                    // a strain of nothing but backslashes is no strain
+                    if ((curStr.length() > 0) && (!curStr.matches("\\\\+")))
                         strain.put(curEntity, curStr);
                     if (curGen.length() > 0)
                         gene.put(curEntity, curGen);
@@ -258,45 +259,37 @@ public class MakePDBSource {
                                                  String taxid,
                                                  boolean isSynthetic) throws Exception {
         int rv = 0;
-        Statement stmt = LocalSQL.createStatement();
-        scientificName = StringUtil.replace(scientificName,"\"","\\\"");
-        if (commonName != null)
-            commonName = StringUtil.replace(commonName,"\"","\\\"");
-        if (strain != null)
-            strain = StringUtil.replace(strain,"\"","\\\"");
-        if (taxid != null)
-            taxid = StringUtil.replace(taxid,"\"","\\\"");
-        ResultSet rs = stmt.executeQuery("select id from pdb_source where scientific_name=\""+
-                                         scientificName+
-                                         "\" and common_name "+
-                                         (commonName==null? "is null" : "=\""+commonName+"\"")+
-                                         " and strain_name "+
-                                         (strain==null? "is null" : "=\""+strain+"\"")+
-                                         " and ncbi_taxid "+
-                                         (taxid==null? "is null" : "=\""+taxid+"\"")+
-                                         " and is_synthetic="+
-                                         (isSynthetic? "1":"0"));
-
-        if (rs.next())
+        // parameters, not text pasted into the statement:  a name can
+        // hold any character (6cj3 has "\\" as its strain)
+        PreparedStatement stmt = LocalSQL.prepareStatement("select id from pdb_source where scientific_name=? and common_name <=> ? and strain_name <=> ? and ncbi_taxid <=> ? and is_synthetic=?");
+        stmt.setString(1, scientificName);
+        stmt.setString(2, commonName);
+        stmt.setString(3, strain);
+        stmt.setString(4, taxid);
+        stmt.setInt(5, (isSynthetic ? 1 : 0));
+        ResultSet rs = stmt.executeQuery();
+        if (rs.next()) {
             rv = rs.getInt(1);
+            rs.close();
+            stmt.close();
+        }
         else {
-            String n = scientificName.toLowerCase();
-            stmt.executeUpdate("insert into pdb_source values (null, \""+
-                               scientificName+"\", "+
-                               (commonName==null? "null" : "\""+commonName+"\"")+
-                               ", "+
-                               (strain==null? "null" : "\""+strain+"\"")+
-                               ", "+
-                               (taxid==null? "null" : "\""+taxid+"\"")+
-                               ", "+
-                               (isSynthetic? "1" : "0")+
-                               ")",
-                               Statement.RETURN_GENERATED_KEYS);
+            rs.close();
+            stmt.close();
+            stmt = LocalSQL.prepareStatement("insert into pdb_source values (null, ?, ?, ?, ?, ?)",
+                                             Statement.RETURN_GENERATED_KEYS);
+            stmt.setString(1, scientificName);
+            stmt.setString(2, commonName);
+            stmt.setString(3, strain);
+            stmt.setString(4, taxid);
+            stmt.setInt(5, (isSynthetic ? 1 : 0));
+            stmt.executeUpdate();
             rs = stmt.getGeneratedKeys();
             rs.next();
             rv = rs.getInt(1);
+            rs.close();
+            stmt.close();
         }
-        stmt.close();
         return rv;
     }
 
@@ -305,23 +298,27 @@ public class MakePDBSource {
     */
     final public static int lookupOrCreateGene(String geneName) throws Exception {
         int rv = 0;
-        Statement stmt = LocalSQL.createStatement();
-        geneName = StringUtil.replace(geneName,"\"","\\\"");
-        ResultSet rs = stmt.executeQuery("select id from pdb_gene where gene_name=\""+
-                                         geneName+
-                                         "\"");
-
-        if (rs.next())
+        PreparedStatement stmt = LocalSQL.prepareStatement("select id from pdb_gene where gene_name=?");
+        stmt.setString(1, geneName);
+        ResultSet rs = stmt.executeQuery();
+        if (rs.next()) {
             rv = rs.getInt(1);
+            rs.close();
+            stmt.close();
+        }
         else {
-            stmt.executeUpdate("insert into pdb_gene values (null, \""+
-                               geneName+"\")",
-                               Statement.RETURN_GENERATED_KEYS);
+            rs.close();
+            stmt.close();
+            stmt = LocalSQL.prepareStatement("insert into pdb_gene values (null, ?)",
+                                             Statement.RETURN_GENERATED_KEYS);
+            stmt.setString(1, geneName);
+            stmt.executeUpdate();
             rs = stmt.getGeneratedKeys();
             rs.next();
             rv = rs.getInt(1);
+            rs.close();
+            stmt.close();
         }
-        stmt.close();
         return rv;
     }
 
