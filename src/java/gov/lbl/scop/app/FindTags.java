@@ -794,6 +794,32 @@ public class FindTags {
             }
         }
 
+        // A chain cannot be all tag.  When the two tags meet or
+        // overlap, or one of them covers the whole chain, neither is
+        // kept and the chain is treated as having no tags.  This
+        // happens to a peptide whose whole sequence is a known tag
+        // (the Strep-tag peptide bound to streptavidin in 1kl3, runs of
+        // glycine), and to a chain whose only observed residues are in
+        // its tag (6iz8 F:  the same tag is found at both ends of the
+        // ATOM records).
+        {
+            int rafLength = RAF.getSeqLength(rafBody);
+            boolean allTag = false;
+            AnnotationRegion rn = (nTag == null ? null : nTag.regions.elementAt(0));
+            AnnotationRegion rc = (cTag == null ? null : cTag.regions.elementAt(0));
+            if ((rn != null) && (rc != null) && (rn.start + rn.length >= rc.start))
+                allTag = true;
+            if ((rn != null) && (rn.length >= rafLength))
+                allTag = true;
+            if ((rc != null) && (rc.start <= 0))
+                allTag = true;
+            if (allTag) {
+                System.out.println("tags of "+sid+" leave nothing of the chain; treated as having no tags");
+                nTag = null;
+                cTag = null;
+            }
+        }
+
         // get actual tag sequences
         String nTagSeq = "-";
         if (nTag != null) {
