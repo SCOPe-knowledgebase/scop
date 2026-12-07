@@ -51,6 +51,8 @@ public class MakePDBSeqadv {
         public int dbEnd = -1;
         public String pdbStart;
         public String pdbEnd;
+        // chain that this alignment belongs to (null if the file does not say)
+        public String chain;
 
         public boolean ok() {
             if ((dbName != null) &&
@@ -75,6 +77,8 @@ public class MakePDBSeqadv {
                 pdbStart = b.pdbStart;
             if (b.pdbEnd != null)
                 pdbEnd = b.pdbEnd;
+            if (b.chain != null)
+                chain = b.chain;
             if (b.dbStart != -1)
                 dbStart = b.dbStart;
             if (b.dbEnd != -1)
@@ -93,9 +97,22 @@ public class MakePDBSeqadv {
         public String category;
         public String pdbResID;
         public String seq;
+        // chain that this record belongs to (null if the file does not say)
+        public String chain;
 
         public int pdbStart; // used in post-processing
         public int pdbEnd;
+
+        /* a copy to merge into, so that the parsed record is not changed */
+        public SEQADV copy() {
+            SEQADV b = new SEQADV();
+            b.dbRef = dbRef;
+            b.category = category;
+            b.pdbResID = pdbResID;
+            b.seq = seq;
+            b.chain = chain;
+            return b;
+        }
 
         public boolean ok() {
             if ((dbRef != null) &&
@@ -121,6 +138,8 @@ public class MakePDBSeqadv {
             if (!b.pdbResID.equals(pdbResID))
                 return false;
             if (!b.seq.equals(seq))
+                return false;
+            if ((chain == null) ? (b.chain != null) : !chain.equals(b.chain))
                 return false;
             return true;
         }
@@ -234,6 +253,23 @@ public class MakePDBSeqadv {
                      (inElement==2)) {
                 inElement = 12;
             }
+            else if ((qName.equals("PDBx:pdbx_strand_id")) &&
+                     (inElement==2)) {
+                inElement = 19;
+                curDBRef.chain = "";
+            }
+            else if ((qName.equals("PDBx:pdbx_pdb_ins_code")) &&
+                     (inElement==3)) {
+                // the insertion code is part of the residue id ("13A")
+                inElement = 16;
+                if (curSeqadv.pdbResID == null)
+                    curSeqadv.pdbResID = "";
+            }
+            else if ((qName.equals("PDBx:pdbx_pdb_strand_id")) &&
+                     (inElement==3)) {
+                inElement = 20;
+                curSeqadv.chain = "";
+            }
             else if ((qName.equals("PDBx:align_id")) &&
                      (inElement==3)) {
                 inElement = 13;
@@ -332,8 +368,13 @@ public class MakePDBSeqadv {
                 if (savedDBRef == null)
                     System.out.println("unknown ref_id "+tmpStr);
                 else {
-                    savedDBRef.merge(curDBRef);
-                    curDBRef = savedDBRef;
+                    // each alignment (struct_ref_seq) is a reference of
+                    // its own:  the alignments of one struct_ref belong
+                    // to different chains, with different residue ranges
+                    DBRef d = new DBRef();
+                    d.merge(savedDBRef);
+                    d.merge(curDBRef);
+                    curDBRef = d;
                 }
                 tmpStr = null;
             }
@@ -347,6 +388,16 @@ public class MakePDBSeqadv {
                       (inElement==12))) {
                 inElement = 2;
             }
+            else if ((qName.equals("PDBx:pdbx_strand_id")) &&
+                     (inElement==19)) {
+                inElement = 2;
+                curDBRef.chain = curDBRef.chain.trim();
+            }
+            else if ((qName.equals("PDBx:pdbx_pdb_strand_id")) &&
+                     (inElement==20)) {
+                inElement = 3;
+                curSeqadv.chain = curSeqadv.chain.trim();
+            }
             else if ((qName.equals("PDBx:align_id")) &&
                      (inElement==13)) {
                 inElement = 3;
@@ -358,6 +409,8 @@ public class MakePDBSeqadv {
             else if (((qName.equals("PDBx:details")) &&
                       (inElement==14)) ||
                      ((qName.equals("PDBx:pdbx_auth_seq_num")) &&
+                      (inElement==16)) ||
+                     ((qName.equals("PDBx:pdbx_pdb_ins_code")) &&
                       (inElement==16))) {
                 inElement = 3;
             }
@@ -424,6 +477,10 @@ public class MakePDBSeqadv {
                 curSeqadv.pdbResID += new String(ch, start, length);
             else if (inElement==17)
                 curChain += new String(ch, start, length);
+            else if (inElement==19)
+                curDBRef.chain += new String(ch, start, length);
+            else if (inElement==20)
+                curSeqadv.chain += new String(ch, start, length);
         }
     }
 
@@ -451,6 +508,16 @@ public class MakePDBSeqadv {
        find dbrefs and seqadv records for all chains from an
        individual PDB release
     */
+    /** with dryRun, prints what would be stored and changes nothing */
+    public static boolean dryRun = false;
+
+    /** does a record that names this chain (or none) belong to the chain? */
+    final private static boolean forChain(String recordChain, char chain) {
+        return ((recordChain == null) ||
+                (recordChain.length() == 0) ||
+                (recordChain.equals(String.valueOf(chain))));
+    }
+
     final public static void findSeqadv(int pdbReleaseID) throws Exception {
         Statement stmt = LocalSQL.createStatement();
         ResultSet rs = stmt.executeQuery("select xml_path from pdb_local where pdb_release_id="+pdbReleaseID);
@@ -489,9 +556,11 @@ public class MakePDBSeqadv {
                     int pdbChainID = rs.getInt(1);
                     rs.close();
 
+                    if (!dryRun) {
                     stmt.executeUpdate("delete from pdb_chain_tag where pdb_chain_diff_id in (select id from pdb_chain_diff where pdb_chain_id="+pdbChainID+")");
                     stmt.executeUpdate("delete from pdb_chain_diff where pdb_chain_id="+pdbChainID);
                     stmt.executeUpdate("delete from pdb_chain_dbref where pdb_chain_id="+pdbChainID);
+                    }
 
                     rs = stmt.executeQuery("select raf_get_body(id) from raf where pdb_chain_id="+pdbChainID+" and first_release_id is null and last_release_id is null and raf_version_id=3");
                     if (!rs.next()) {
@@ -509,6 +578,8 @@ public class MakePDBSeqadv {
                     Vector<DBRef> dbRefs = h.dbRefs.get(entity);
                     if (dbRefs != null) {
                         for (DBRef d : dbRefs) {
+                            if (!forChain(d.chain, chain))
+                                continue;
                             // System.out.println("debug: "+d.pdbStart+" "+d.pdbEnd+" "+d.dbName+" "+d.dbCode+" "+d.dbStart+" "+d.dbEnd);
                             // System.out.println("debug: "+rafBody);
                             stmt2.setString(2,d.dbName);
@@ -527,6 +598,11 @@ public class MakePDBSeqadv {
                                 stmt2.setNull(8,java.sql.Types.BIGINT);
                             else 
                                 stmt2.setInt(8,pe);
+                            if (dryRun) {
+                                System.out.println("dbref\t"+chain+"\t"+d.dbName+"\t"+d.dbCode+"\t"+d.dbStart+"\t"+d.dbEnd+"\t"+(ps==-1 ? "NULL" : ""+ps)+"\t"+(pe==-1 ? "NULL" : ""+pe));
+                                assignedIDs.put(d,new Integer(0));
+                                continue;
+                            }
                             stmt2.executeUpdate();
 
                             rs = stmt2.getGeneratedKeys();
@@ -537,17 +613,25 @@ public class MakePDBSeqadv {
                         }
                     }
 
-                    Vector<SEQADV> seqadvs = h.seqadvs.get(entity);
-                    int ns = 0;
-                    if (seqadvs != null)
-                        ns = seqadvs.size();
+                    // this chain's own records, as copies:  merging
+                    // changes them, and the parsed ones are used again
+                    // for the next chain of the entity
+                    Vector<SEQADV> seqadvs = new Vector<SEQADV>();
+                    if (h.seqadvs.get(entity) != null) {
+                        for (SEQADV s : h.seqadvs.get(entity)) {
+                            if ((forChain(s.chain, chain)) &&
+                                (assignedIDs.get(s.dbRef) != null))
+                                seqadvs.add(s.copy());
+                        }
+                    }
+                    int ns = seqadvs.size();
                     SEQADV s1 = null;
                     for (int j=0; j<=ns; j++) {
                         SEQADV s2 = null;
                         if (j<ns) {
                             s2 = seqadvs.get(j);
                             s2.pdbStart = s2.pdbEnd =
-                                RAF.indexOf(rafBody,s2.pdbResID,true);
+                                RAF.indexOf(rafBody,s2.pdbResID.trim(),true);
                         }
 
                         // try to merge s2 into s1
@@ -566,14 +650,20 @@ public class MakePDBSeqadv {
                         if (!merged) {
                             if (s1 != null) {
                                 // save s1
+                                if (!dryRun) {
                                 stmt3.setInt(2,assignedIDs.get(s1.dbRef));
                                 stmt3.setInt(3,lookupOrCreateCategory(s1.category));
+                                }
                                 stmt3.setInt(4,s1.pdbStart);
                                 stmt3.setInt(5,s1.pdbEnd);
                                 stmt3.setString(6,s1.seq);
                                 if ((s1.pdbStart > -1) &&
-                                    (s1.pdbEnd > -1))
-                                    stmt3.executeUpdate();
+                                    (s1.pdbEnd > -1)) {
+                                    if (dryRun)
+                                        System.out.println("diff\t"+chain+"\t"+s1.pdbStart+"\t"+s1.pdbEnd+"\t"+s1.seq+"\t"+s1.category);
+                                    else
+                                        stmt3.executeUpdate();
+                                }
                             }
                             s1 = s2;
                         }
@@ -602,6 +692,14 @@ public class MakePDBSeqadv {
                 while (rs.next()) {
                     int id = rs.getInt(1);
                     findSeqadv(id);
+                }
+            }
+            else if (argv[0].equals("check")) {
+                // dry run for given pdb release ids
+                dryRun = true;
+                for (int i=1; i<argv.length; i++) {
+                    System.out.println("release\t"+argv[i]);
+                    findSeqadv(StringUtil.atoi(argv[i]));
                 }
             }
             else if (argv[0].equals("fixnull")) {
