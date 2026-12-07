@@ -206,6 +206,9 @@ public class JobDaemon {
                                        StringUtil.atoi(arg[3]));
                     break;
                 case 21:
+                    // as for job 7:  thumbnails on one core, and on
+                    // all cores only when the job has failed before
+                    PromoteASTEROIDS.renderWithAllCores = (nFailures > 0);
                     PromoteASTEROIDS.processChain(targetID,
                                                   StringUtil.atoi(arg[0]),
                                                   StringUtil.atoi(arg[1]),

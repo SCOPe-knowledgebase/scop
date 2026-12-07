@@ -726,6 +726,15 @@ public class PromoteASTEROIDS {
     final private static int HISTORY_WEEKLY = 12;
 
     /**
+       Render thumbnails with every core?  One core is enough for
+       almost every structure; the job daemon sets this when the
+       promotion job has failed before (as it does for the thumbnail
+       job itself), since the failure may have been a render that
+       ran out of time.
+    */
+    public static boolean renderWithAllCores = false;
+
+    /**
        LocalSQL.createNode returns 0 instead of throwing
     */
     final private static void checkCreated(int nodeID,
@@ -1444,7 +1453,7 @@ public class PromoteASTEROIDS {
         // replace the images, and unlink them from the nodes that
         // this domain represents.
         if (!hasThumbnail(stmt, nodeID)) {
-            MakeThumbnails.makeThumbnail(nodeID,true);
+            MakeThumbnails.makeThumbnail(nodeID,renderWithAllCores);
             rv += ", thumbnail";
         }
 

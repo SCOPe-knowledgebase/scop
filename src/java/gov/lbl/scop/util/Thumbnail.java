@@ -1089,18 +1089,30 @@ public class Thumbnail {
         outfile.printf("quit\n");
         outfile.close();
 
-        ProcessBuilder pb = new ProcessBuilder("/usr/bin/pymol", "-c", tmpFile.getPath());
-        pb.redirectErrorStream(true);
-        Process p = pb.start();
+        // A render takes several GB whatever it is drawing, and one
+        // that uses every core (a retry) leaves none for another:  only
+        // so many at a time on one host.
+        HostSlot slot = (needsCPU ?
+                         HostSlot.acquire("render-all", 1) :
+                         HostSlot.acquire("render", HostSlot.renderSlots()));
         ByteArrayOutputStream pymolLog = new ByteArrayOutputStream();
-        InputStream pymolOutput = p.getInputStream();
-        byte[] buffer = new byte[8192];
-        int n;
-        while ((n = pymolOutput.read(buffer)) != -1) {
-            if (pymolLog.size() < 65536)
-                pymolLog.write(buffer, 0, n);
+        int exitCode;
+        try {
+            ProcessBuilder pb = new ProcessBuilder("/usr/bin/pymol", "-c", tmpFile.getPath());
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            InputStream pymolOutput = p.getInputStream();
+            byte[] buffer = new byte[8192];
+            int n;
+            while ((n = pymolOutput.read(buffer)) != -1) {
+                if (pymolLog.size() < 65536)
+                    pymolLog.write(buffer, 0, n);
+            }
+            exitCode = p.waitFor();
         }
-        int exitCode = p.waitFor();
+        finally {
+            slot.release();
+        }
         tmpFile.delete();
         if (exitCode != 0)
             throw new IOException("PyMOL failed with exit code "+exitCode+
