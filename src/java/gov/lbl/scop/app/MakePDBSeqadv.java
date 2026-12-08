@@ -511,6 +511,16 @@ public class MakePDBSeqadv {
     /** with dryRun, prints what would be stored and changes nothing */
     public static boolean dryRun = false;
 
+    /**
+       A chain that already has reference or difference rows is left
+       alone unless rebuild is set.  Rebuilding deletes the chain's tag
+       rows (they point at its difference rows), and the tags decide the
+       chain's tag-trimmed sequence, so running the RAF job again on a
+       release must not rebuild them:  sequences that were published
+       would change.
+    */
+    public static boolean rebuild = false;
+
     /** does a record that names this chain (or none) belong to the chain? */
     final private static boolean forChain(String recordChain, char chain) {
         return ((recordChain == null) ||
@@ -555,6 +565,17 @@ public class MakePDBSeqadv {
                 if (rs.next()) {
                     int pdbChainID = rs.getInt(1);
                     rs.close();
+
+                    if ((!dryRun) && (!rebuild)) {
+                        rs = stmt.executeQuery("select (select count(*) from pdb_chain_dbref where pdb_chain_id="+pdbChainID+") + (select count(*) from pdb_chain_diff where pdb_chain_id="+pdbChainID+")");
+                        rs.next();
+                        int nRows = rs.getInt(1);
+                        rs.close();
+                        if (nRows > 0) {
+                            System.out.println("chain "+chain+" already has dbref/seqadv rows; left alone");
+                            continue;
+                        }
+                    }
 
                     if (!dryRun) {
                     stmt.executeUpdate("delete from pdb_chain_tag where pdb_chain_diff_id in (select id from pdb_chain_diff where pdb_chain_id="+pdbChainID+")");
@@ -702,7 +723,16 @@ public class MakePDBSeqadv {
                     findSeqadv(StringUtil.atoi(argv[i]));
                 }
             }
+            else if (argv[0].equals("rebuild")) {
+                // replace the rows (and delete the tags) of given pdb release ids
+                rebuild = true;
+                for (int i=1; i<argv.length; i++) {
+                    System.out.println("release\t"+argv[i]);
+                    findSeqadv(StringUtil.atoi(argv[i]));
+                }
+            }
             else if (argv[0].equals("fixnull")) {
+                rebuild = true;
                 rs = stmt.executeQuery("select distinct(c.pdb_release_id) from pdb_chain_dbref pcd, pdb_chain c where c.id=pcd.pdb_chain_id and (pcd.pdb_align_start is null or pcd.pdb_align_end is null)");
                 while (rs.next()) {
                     int id = rs.getInt(1);
@@ -711,6 +741,7 @@ public class MakePDBSeqadv {
                 }
             }
             else if (argv[0].equals("fixv3")) {
+                rebuild = true;
                 rs = stmt.executeQuery("select distinct(c.pdb_release_id) from pdb_chain_dbref pcd, pdb_chain c, raf r where c.id=pcd.pdb_chain_id and r.pdb_chain_id=c.id and r.first_release_id is null and r.last_release_id is null and r.raf_version_id=3");
                 while (rs.next()) {
                     int id = rs.getInt(1);
@@ -719,6 +750,7 @@ public class MakePDBSeqadv {
                 }
             }
             else {
+                rebuild = true;
                 rs = stmt.executeQuery("select pdb_release_id from pdb_local where xml_path = \""+argv[0]+"\"");
                 while (rs.next()) {
                     int id = rs.getInt(1);
