@@ -487,6 +487,12 @@ public class FindTags {
        Returns array containing nTag and cTag (either can be null
        if not found).
     */
+    /**
+       with dryRun, findTagsInChain works the tags out afresh (ignoring
+       any stored for the chain), prints them and stores nothing
+    */
+    public static boolean dryRun = false;
+
     final public static Annotation[] findTagsInChain(int astralChainID) throws Exception {
         Statement stmt = LocalSQL.createStatement();
         ResultSet rs;
@@ -522,12 +528,14 @@ public class FindTags {
                 cTag = a;
         }
         rs.close();
-        if ((nTag != null) || (cTag != null)) {
+        if ((!dryRun) && ((nTag != null) || (cTag != null))) {
             stmt.close();
             rv[0] = nTag;
             rv[1] = cTag;
             return rv;
         }
+        nTag = null;
+        cTag = null;
         
         AnnotationSet asTags = new AnnotationSet(astralChainID);
         asTags.load(stmt);
@@ -870,6 +878,24 @@ public class FindTags {
         if ((nTag != null) || (cTag != null)) {
             System.out.println((inferredTags? 2 : 1)+" "+sid+" "+seq+" "+nTagSeq+" "+cTagSeq);
         } 
+
+        if (dryRun) {
+            String n = "-";
+            String c = "-";
+            if (nTag != null) {
+                AnnotationRegion r = nTag.regions.elementAt(0);
+                n = "0-"+(r.length-1)+":"+nTag.hitNodeID;
+            }
+            if (cTag != null) {
+                AnnotationRegion r = cTag.regions.elementAt(0);
+                c = r.start+"-"+(r.start+r.length-1)+":"+cTag.hitNodeID;
+            }
+            System.out.println("tags\t"+astralChainID+"\t"+pdbChainID+"\t"+n+"\t"+c+"\t"+(inferredTags ? "inferred" : "explicit"));
+            stmt.close();
+            rv[0] = nTag;
+            rv[1] = cTag;
+            return rv;
+        }
 
         // record tags in table
         if ((seq.startsWith(nTagSeq)) && (nTag != null)) {
