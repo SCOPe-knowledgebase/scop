@@ -733,6 +733,50 @@ public class MakeAPISearchIndex {
         System.out.println("Indexed " + n + " nodes");
     }
 
+    /**
+       Builds the index of one release and leaves the rows of every
+       other release as they are.  rebuildIndex() empties both tables
+       first, which must not be done while the index of the current
+       release is in use and is kept up to date by promotion.
+    */
+    final public static void addRelease(int releaseID) throws Exception {
+        LocalSQL.connectRW();
+        Statement stmt = LocalSQL.createStatement();
+
+        stmt.executeUpdate("delete from scop_api_search_token where release_id=" + releaseID);
+        stmt.executeUpdate("delete from scop_api_search_target where release_id=" + releaseID);
+        seenPDBTargets.clear();
+        nodeCache.clear();
+
+        openInsertStatements();
+
+        ResultSet rs = stmt.executeQuery(
+            "select id from scop_node where level_id>1 and release_id=" +
+            releaseID + " order by id"
+        );
+        Vector<Integer> nodeIDs = new Vector<Integer>();
+        while (rs.next())
+            nodeIDs.add(rs.getInt(1));
+        rs.close();
+
+        int n = 0;
+        long startTime = System.currentTimeMillis();
+        for (Integer nodeID : nodeIDs) {
+            indexNodePrepared(nodeID.intValue());
+            n++;
+            if ((n % 10000) == 0) {
+                long elapsed = Math.max(1L, System.currentTimeMillis() - startTime);
+                long nodesPerHour = (long)(((double)n * 3600000.0) / elapsed);
+                System.out.println("Indexed " + n + " of " + nodeIDs.size() +
+                                   " nodes (" + nodesPerHour + "/hour)");
+            }
+        }
+
+        closeInsertStatements();
+        stmt.close();
+        System.out.println("Indexed " + n + " nodes of release_id " + releaseID);
+    }
+
     final public static void rebuildIndex() throws Exception {
         LocalSQL.connectRW();
         int releaseID = LocalSQL.getLatestSCOPRelease(true);
@@ -740,8 +784,10 @@ public class MakeAPISearchIndex {
     }
 
     private static void usage() {
-        System.out.println("Usage: MakeAPISearchIndex [--latest-public | --release-id ID | --all-releases]");
+        System.out.println("Usage: MakeAPISearchIndex [--latest-public | --release-id ID | --all-releases | --add-release-id ID]");
         System.out.println("Default: --latest-public");
+        System.out.println("The first three empty the index and build it again; --add-release-id");
+        System.out.println("replaces the rows of one release and leaves the others alone.");
     }
 
     final public static void main(String argv[]) {
@@ -763,6 +809,17 @@ public class MakeAPISearchIndex {
                     releaseID = Integer.parseInt(argv[++i]);
                     useLatestPublic = false;
                     allReleases = false;
+                }
+                else if (argv[i].equals("--add-release-id")) {
+                    if (i + 1 >= argv.length) {
+                        usage();
+                        return;
+                    }
+                    LocalSQL.connectRW();
+                    int addID = Integer.parseInt(argv[++i]);
+                    System.out.println("Adding release_id " + addID + " to the index");
+                    addRelease(addID);
+                    return;
                 }
                 else if (argv[i].equals("--all-releases")) {
                     allReleases = true;
