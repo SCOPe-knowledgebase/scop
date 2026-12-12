@@ -1478,9 +1478,11 @@ public class ASTEROIDS {
         final public void assignSids(String prefix) throws Exception {
             int n = annotations.size();
             // if the annotation spans the chain, the sid ends with '_'
+            // (an annotation with no observed residues has no description,
+            // and so does not span the chain)
             if (n == 1 ) {
                 String description = annotations.get(0).getHeaderRegions(rafLine);
-                if (description.endsWith(":")) {
+                if ((description != null) && description.endsWith(":")) {
                     annotations.get(0).sid = prefix + sid + "_";
                     return;
                 }
