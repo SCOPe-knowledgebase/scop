@@ -36,6 +36,22 @@ public class ParsePDB {
         return sqlDateFormat.format(tmpD);
     }
 
+    /**
+       The path under which every host sees a file of the lab's
+       shared file system:  /lab/...  The file servers' mount points
+       are removed, and so is the leading /data that the file server
+       itself (dipa) puts before /lab, so that an import run there
+       stores the same paths as one run anywhere else.
+    */
+    final public static String labPath(String path) {
+        path = StringUtil.replace(path,"/mnt/net/imperial.jmcnet/data","");
+        path = StringUtil.replace(path,"/mnt/net/ipa.jmcnet/data","");
+        path = StringUtil.replace(path,"/mnt/net/dipa.jmcnet/data","");
+        if (path.startsWith("/data/lab/"))
+            path = path.substring(5);
+        return path;
+    }
+
     final public static int lookupOrCreateEntry(String pdbCode) throws Exception {
         int id = LocalSQL.lookupPDB(pdbCode);
         if (id==0) {
@@ -351,9 +367,7 @@ public class ParsePDB {
             if (pdbs==null)
                 System.exit(0);
             for (File pdb : pdbs) {
-                String fileName = StringUtil.replace(pdb.getAbsolutePath(),"/mnt/net/imperial.jmcnet/data","");
-                fileName = StringUtil.replace(fileName,"/mnt/net/ipa.jmcnet/data","");
-                fileName = StringUtil.replace(fileName,"/mnt/net/dipa.jmcnet/data","");
+                String fileName = labPath(pdb.getAbsolutePath());
 
                 if (fileName.endsWith(".Z"))
                     continue;
@@ -463,9 +477,7 @@ public class ParsePDB {
                                             xmlFile = new File(xmlName);
                                         }
                                         if (xmlFile.exists()) {
-                                            xmlName = StringUtil.replace(xmlFile.getCanonicalPath(),"/mnt/net/imperial.jmcnet/data","");
-                                            xmlName = StringUtil.replace(xmlName,"/mnt/net/ipa.jmcnet/data","");
-                                            xmlName = StringUtil.replace(xmlName,"/mnt/net/dipa.jmcnet/data","");
+                                            xmlName = labPath(xmlFile.getCanonicalPath());
                                             setReleaseXML(relID,xmlName);
                                         }
                                     }
@@ -555,9 +567,7 @@ public class ParsePDB {
                                 xmlFile = new File(xmlName);
                             }
                             if (xmlFile.exists()) {
-                                xmlName = StringUtil.replace(xmlFile.getCanonicalPath(),"/mnt/net/imperial.jmcnet/data","");
-                                xmlName = StringUtil.replace(xmlName,"/mnt/net/ipa.jmcnet/data","");
-                                xmlName = StringUtil.replace(xmlName,"/mnt/net/dipa.jmcnet/data","");
+                                xmlName = labPath(xmlFile.getCanonicalPath());
                                 setReleaseXML(relID,xmlName);
                             }
                         }
