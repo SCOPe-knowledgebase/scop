@@ -35,7 +35,8 @@ Skill benchmarks (skills-benchmarks/)
   answers, evaluations, logs and captured API traffic.
 - Added the alphafold-scope-homology benchmark (suite 1.18.4) and its run.
 - Added the complete record of the Nicolin-1 agent session described in the
-  SCOPe 2026 Nucleic Acids Research paper (skills-benchmarks/transcripts/).
+  SCOPe 2026 Nucleic Acids Research paper, doi:10.1093/nar/gkag1233
+  (skills-benchmarks/transcripts/).
 
 Repository
 - Moved to https://github.com/SCOPe-knowledgebase/scop; the default branch is
